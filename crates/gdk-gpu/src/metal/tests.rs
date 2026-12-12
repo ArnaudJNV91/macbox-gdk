@@ -435,6 +435,228 @@ fn archive_phase(phase: &str) {
     }
 }
 
+#[cfg(macbox_dxc_metal)]
+const MTL4_ARC_PHASE: &str = "MACBOX_TEST_MTL4_ARC_PHASE";
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn mtl4_compiler_and_serializer_archive_roundtrip_all_pipeline_kinds() {
+    const NAME: &str = "mtl4_compiler_and_serializer_archive_roundtrip_all_pipeline_kinds";
+    if let Ok(phase) = std::env::var(MTL4_ARC_PHASE) {
+        mtl4_arc_phase(&phase);
+        return;
+    }
+    let Some(m) = bridge(NAME) else { return };
+    match m.compute_pipeline(BINDING, false) {
+        Ok(p) => m.release(p.handle),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {NAME}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = format!(r"Z:\tmp\macbox-mtl4-arc-{}-{nanos}", std::process::id());
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for phase in ["write", "read-only-hit"] {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(MTL4_ARC_PHASE, phase)
+            .env("MACBOX_METAL_CACHE", &root)
+            .env("MACBOX_METAL_ARCHIVE_WRITE", if phase == "read-only-hit" { "0" } else { "1" })
+            .env("MACBOX_METAL_MTL4_COMPILER", "1")
+            .env("MACBOX_METAL_REQ_TPG", "1")
+            .env("MACBOX_METAL_FWD_PROGRESS", "weak")
+            .env("MACBOX_METAL_CONTENTION_RELIEF", "none")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}
+
+#[cfg(macbox_dxc_metal)]
+fn mtl4_arc_phase(phase: &str) {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let m = metal().expect("the child has the bridge");
+    let layout = RootLayout {
+        params: vec![Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::Pixel }],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(false),
+    };
+    let vs = with_root_signature(DRAW_VS, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let ms = with_root_signature(DRAW_MS, &layout.for_stage(Visibility::Mesh).serialize()).unwrap();
+    let ps = with_root_signature(DRAW_PS, &layout.for_stage(Visibility::Pixel).serialize()).unwrap();
+    let rect_vs = with_root_signature(DRAW_RECT, &layout.for_stage(Visibility::Vertex).serialize()).unwrap();
+    let rect_gs = gdk_shader::emit::rectangle_gs(&rect_vs).expect("rectangle_gs");
+
+    let mut targets_1x = RenderTargets { samples: 1, topology: 3, ..Default::default() };
+    targets_1x.colors[0] = format::mtl::RGBA8_UNORM;
+    targets_1x.blend[0] = blend_word(false, [1, 0, 0], [1, 0, 0], 15);
+
+    let targets_depth_only = RenderTargets { samples: 1, topology: 3, depth: format::mtl::DEPTH32_FLOAT, ..Default::default() };
+
+    let mut targets_2x = targets_1x;
+    targets_2x.samples = 2;
+
+    let compile_base = || {
+        let p_cs = m.compute_pipeline(BINDING, false).expect("compute");
+        let p_vs_ps = m.render_pipeline(crate::metal::Program::Vertex(&vs), Some(&ps), &targets_1x, &[]).expect("vs+ps");
+        let p_depth = m.render_pipeline(crate::metal::Program::Vertex(&vs), None, &targets_depth_only, &[]).expect("depth-only");
+        let p_ms = m.render_pipeline(crate::metal::Program::Mesh(&ms), Some(&ps), &targets_1x, &[]).expect("mesh");
+        let p_gs = m
+            .render_pipeline(crate::metal::Program::Geometry { vertex: &rect_vs, geometry: &rect_gs }, Some(&ps), &targets_1x, &[])
+            .expect("geom");
+        [p_cs.handle, p_vs_ps.handle, p_depth.handle, p_ms.handle, p_gs.handle]
+    };
+
+    let before = m.archive_stats(false);
+    match phase {
+        "write" => {
+            assert_eq!(before.shards_loaded, 0, "{before:?}");
+            let base = compile_base();
+            let mid = m.archive_stats(true);
+            assert!(mid.shards_written >= 4, "expected >= 4 shards across all pipeline kinds: {mid:?}");
+            assert_eq!((mid.add_failures, mid.save_failures, mid.rename_failures), (0, 0, 0), "{mid:?}");
+
+            let p_msaa = m.render_pipeline(crate::metal::Program::Vertex(&vs), Some(&ps), &targets_2x, &[]).expect("vs+ps 2x");
+            let after = m.archive_stats(true);
+            assert!(after.shards_written > mid.shards_written, "2x MSAA variant did not write a new shard: {after:?}");
+            assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
+            assert_eq!(m.errors(), 0);
+            for h in base {
+                m.release(h);
+            }
+            m.release(p_msaa.handle);
+        }
+        "read-only-hit" => {
+            assert!(before.shards_loaded >= 5, "expected >= 5 loaded shards: {before:?}");
+            let base = compile_base();
+            let p_msaa = m.render_pipeline(crate::metal::Program::Vertex(&vs), Some(&ps), &targets_2x, &[]).expect("vs+ps 2x");
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 6, "expected 6 archive hits: {after:?}");
+            assert_eq!(after.misses, before.misses, "unexpected archive miss on reload: {after:?}");
+            assert_eq!(m.errors(), 0);
+            for h in base {
+                m.release(h);
+            }
+            m.release(p_msaa.handle);
+        }
+        _ => panic!("unknown phase {phase}"),
+    }
+}
+
+const MTL4_CONC_PHASE: &str = "MACBOX_TEST_MTL4_CONC_PHASE";
+
+#[test]
+fn mtl4_compiler_concurrent_compile_and_flush_no_deadlock() {
+    const NAME: &str = "mtl4_compiler_concurrent_compile_and_flush_no_deadlock";
+    if let Ok(phase) = std::env::var(MTL4_CONC_PHASE) {
+        mtl4_conc_phase(&phase);
+        return;
+    }
+    let Some(_m) = bridge(NAME) else { return };
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+    let root = format!(r"Z:\tmp\macbox-mtl4-conc-{}-{nanos}", std::process::id());
+    std::fs::create_dir_all(&root).unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let mut outcome = Ok(());
+    for phase in ["write", "read-only-hit"] {
+        let out = std::process::Command::new(&exe)
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(MTL4_CONC_PHASE, phase)
+            .env("MACBOX_METAL_CACHE", &root)
+            .env("MACBOX_METAL_ARCHIVE_WRITE", if phase == "read-only-hit" { "0" } else { "1" })
+            .env("MACBOX_METAL_MTL4_COMPILER", "1")
+            .output()
+            .unwrap();
+        let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        if !out.status.success() || !text.contains("1 passed") {
+            outcome = Err(format!("phase {phase} failed:\n{text}"));
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    outcome.unwrap_or_else(|e| panic!("{e}"));
+}
+
+fn mtl4_conc_phase(phase: &str) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let m = metal().expect("the child has the bridge");
+    let make_src = |i: u32| {
+        format!(
+            "#include <metal_stdlib>\nusing namespace metal;\nkernel void main_cs(device uint *out [[buffer(0)]], uint id [[thread_position_in_grid]]) {{ out[id] = id * {a}u + {b}u; }}\n",
+            a = i + 3,
+            b = i * 17 + 1,
+        )
+    };
+    let before = m.archive_stats(false);
+    match phase {
+        "write" => {
+            let done = AtomicBool::new(false);
+            let handles = std::thread::scope(|s| {
+                let flusher = s.spawn(|| {
+                    while !done.load(Ordering::Acquire) {
+                        let _ = m.archive_stats(true);
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                });
+                let workers: Vec<_> = (0..4u32)
+                    .map(|w| {
+                        s.spawn(move || {
+                            let mut out = Vec::with_capacity(8);
+                            for k in 0..8u32 {
+                                let idx = w * 8 + k;
+                                let p = m.compute_pipeline_msl(&make_src(idx), [1, 1, 1]).expect("concurrent msl compile");
+                                out.push(p.handle);
+                            }
+                            out
+                        })
+                    })
+                    .collect();
+                let mut all = Vec::with_capacity(32);
+                for w in workers {
+                    all.extend(w.join().unwrap());
+                }
+                done.store(true, Ordering::Release);
+                flusher.join().unwrap();
+                all
+            });
+            let after = m.archive_stats(true);
+            assert!(after.shards_written >= 1, "expected at least one shard written: {after:?}");
+            assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
+            assert_eq!(m.errors(), 0);
+            for h in handles {
+                m.release(h);
+            }
+        }
+        "read-only-hit" => {
+            assert!(before.shards_loaded >= 1, "expected loaded shard(s): {before:?}");
+            let mut handles = Vec::with_capacity(32);
+            for idx in 0..32u32 {
+                let p = m.compute_pipeline_msl(&make_src(idx), [1, 1, 1]).expect("reload msl compile");
+                handles.push(p.handle);
+            }
+            let after = m.archive_stats(true);
+            assert!(after.hits >= before.hits + 32, "expected 32 archive hits: {after:?}");
+            assert_eq!(after.misses, before.misses, "unexpected archive miss: {after:?}");
+            assert_eq!((after.add_failures, after.save_failures, after.rename_failures), (0, 0, 0), "{after:?}");
+            assert_eq!(m.errors(), 0);
+            for h in handles {
+                m.release(h);
+            }
+        }
+        _ => panic!("unknown phase {phase}"),
+    }
+}
+
 /// The converter runtime's heap entry: GPU address, texture view id, metadata.
 #[cfg(macbox_dxc_metal)]
 #[repr(C)]

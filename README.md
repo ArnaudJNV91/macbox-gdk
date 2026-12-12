@@ -286,6 +286,11 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_HW_RT_SHADERS` | `0`, `1` | `0` | Route eligible RT shader sites to Metal hardware `RayQuery` (requires `MACBOX_METAL_HW_RT=1`). |
 | `MACBOX_METAL_HW_RT_ALL` | `0`, `1` | `0` | Lower all RT sites to opaque hardware `RayQuery` (experimental; heavier GPU cost). |
 | `MACBOX_METAL_FAST_IR` | `nobounds`, `nan`, `0`, `1`, `2`, `3` | `nobounds` | `libmetalirconverter` optimization mode (`nobounds` drops per-load bounds checks while keeping NaN-to-zero; `nan` adds bounds checks). |
+| `MACBOX_METAL_MTL4_COMPILER` | `0`, `1` | `1` (macOS 26+) | Use Metal 4 `MTL4Compiler` and `MTL4PipelineDataSetSerializer`/`MTL4Archive` for pipeline compilation and sharded disk caching (`0` forces Metal 3 `MTLBinaryArchive`). |
+| `MACBOX_METAL_MTL4_FLUSH_BATCH` | `1`..`4096` | `32` | New Metal 4 pipelines per serializer slot before scheduling an async shard flush. |
+| `MACBOX_METAL_REQ_TPG` | `0`, `1` | `1` | Set `requiredThreadsPerThreadgroup` on compute and mesh pipeline descriptors (macOS 26+). |
+| `MACBOX_METAL_FWD_PROGRESS` | `0`, `weak`, `strong` | `0` | Compute pipeline `forwardProgressUsage` hint (macOS 27+). |
+| `MACBOX_METAL_CONTENTION_RELIEF` | `0`, `none`, `weak`, `strong` | `0` | Compute pipeline `contentionRelief` hint (macOS 27+). |
 
 ### Shader Translation & Wave64 Lowering
 | Variable | Values | Default | Description |
