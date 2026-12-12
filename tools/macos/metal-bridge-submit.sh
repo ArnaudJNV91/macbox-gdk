@@ -251,7 +251,40 @@ static NTSTATUS submit(void *p)
         // An indirect-argument barrier (no K_BARRIER_NO_IND) since the last
         // MACBOX_METAL_INDIRECT_COMPUTE_CUT commit: only then can earlier work in
         // this command buffer have produced arguments the title wants ordered.
+        // 0 = none, 1 = full/untracked barrier (cut before any indirect compute),
+        // 2 = exact buffer handles recorded in `ind_cut_res[0..ind_cut_res_n]`.
         int ind_cut_barrier = 0;
+        u64 ind_cut_res[32];
+        size_t ind_cut_res_n = 0;
+#define NOTE_IND_CUT(hdr_, rp_, rn_) do { \
+            if (!((hdr_) & K_BARRIER_NO_IND) && cb_wrote_buf_since_cut && ind_cut_barrier != 1) { \
+                u64 _nr = (rn_); \
+                if (_nr == 0) { \
+                    ind_cut_barrier = 1; \
+                    ind_cut_res_n = 0; \
+                } else { \
+                    const u64 *_rp = (rp_); \
+                    ind_cut_barrier = 2; \
+                    for (u64 _ri = 0; _ri < _nr; _ri++) { \
+                        u64 _h = _rp[_ri]; \
+                        if (!_h) { ind_cut_barrier = 1; ind_cut_res_n = 0; break; } \
+                        int _seen = 0; \
+                        for (size_t _si = 0; _si < ind_cut_res_n; _si++) { \
+                            if (ind_cut_res[_si] == _h) { _seen = 1; break; } \
+                        } \
+                        if (!_seen) { \
+                            if (ind_cut_res_n < 32) { \
+                                ind_cut_res[ind_cut_res_n++] = _h; \
+                            } else { \
+                                ind_cut_barrier = 1; \
+                                ind_cut_res_n = 0; \
+                                break; \
+                            } \
+                        } \
+                    } \
+                } \
+            } \
+        } while (0)
         u64 gprof_sb_cap = 0;
         id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot, &gprof_sb_cap) : nil;
         MTLTimestamp gprof_min_ts = 0;
@@ -460,6 +493,8 @@ static NTSTATUS submit(void *p)
             commands = nil; \
             cb_encoded = 0; \
             cb_wrote_buf_since_cut = 0; \
+            ind_cut_barrier = 0; \
+            ind_cut_res_n = 0; \
             cb_fence_armed = 0; \
             rfence_armed = 0; \
             render_barrier_pending = 0; \
@@ -482,6 +517,8 @@ static NTSTATUS submit(void *p)
             WAIT_FOR_MFX_DEPS(commands); \
             cb_encoded = 0; \
             cb_wrote_buf_since_cut = 0; \
+            ind_cut_barrier = 0; \
+            ind_cut_res_n = 0; \
             cb_fence_armed = 0; \
             rfence_armed = 0; \
             render_barrier_pending = 0; \
@@ -687,17 +724,26 @@ static NTSTATUS submit(void *p)
                     // Only after an indirect-argument barrier: a run of indirect
                     // dispatches behind one barrier commits once, not once each.
                     if (indirect_compute_cut && ind_cut_barrier && cb_wrote_buf_since_cut && cb_encoded && o[1]) {
-                        ind_cut_barrier = 0;
-                        FLUSH_PRE_MFX();
-                        // No event waits here (unlike after MetalFX): those drain the GPU on
-                        // every such dispatch. This queue runs its command buffers in order,
-                        // and the fences the committed encoders updated still order the
-                        // next encoder's work after theirs.
-                        commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
-                        cb_encoded = 0;
-                        cb_wrote_buf_since_cut = 0;
-                        cb_fence_armed = 1;
-                        rfence_armed = 1;
+                        int need_cut = (ind_cut_barrier == 1);
+                        if (!need_cut) {
+                            for (size_t _si = 0; _si < ind_cut_res_n; _si++) {
+                                if (ind_cut_res[_si] == o[1]) { need_cut = 1; break; }
+                            }
+                        }
+                        if (need_cut) {
+                            ind_cut_barrier = 0;
+                            ind_cut_res_n = 0;
+                            FLUSH_PRE_MFX();
+                            // No event waits here (unlike after MetalFX): those drain the GPU on
+                            // every such dispatch. This queue runs its command buffers in order,
+                            // and the fences the committed encoders updated still order the
+                            // next encoder's work after theirs.
+                            commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
+                            cb_encoded = 0;
+                            cb_wrote_buf_since_cut = 0;
+                            cb_fence_armed = 1;
+                            rfence_armed = 1;
+                        }
                     }
                     COMPUTE
                     if (direct_dispatch(o, direct_ind_c)) {
@@ -1073,7 +1119,7 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             case K_BARRIER: {
-                if (!(header & K_BARRIER_NO_IND) && cb_wrote_buf_since_cut) ind_cut_barrier = 1;
+                NOTE_IND_CUT(header, o, (len > 1 && len <= 9) ? (len - 1) : 0);
                 if (compute && compute_dirty) {
                     u64 covered = compute_fence_run(w + at, a->words - at, direct_ind_c,
                         compute_wrote_since_enc, ind_c_saw_barrier, clamped_at || rect_offs);
@@ -1230,7 +1276,7 @@ static NTSTATUS submit(void *p)
                                 }
                                 if (!(nh & K_BARRIER_NO_IND)) {
                                     ind_c_saw_barrier = 1;
-                                    if (cb_wrote_buf_since_cut) ind_cut_barrier = 1;
+                                    NOTE_IND_CUT(nh, w + at + len + 1, (nl > 1 && nl <= 9) ? (nl - 1) : 0);
                                 }
                                 if (rfence_armed && !(nh & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)))
                                     render_barrier_pending = 1;
@@ -3548,6 +3594,7 @@ static NTSTATUS submit(void *p)
 #undef START_POST_MFX_CB
 #undef WAIT_FOR_MFX_DEPS
 #undef FLUSH_PRE_MFX
+#undef NOTE_IND_CUT
 #undef FG_SNAP_RUN
 #undef FLUSH_RESIDENCY
 #undef COMPUTE
@@ -6154,16 +6201,17 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     int revoked = atomic_load_explicit(&gpu_revoked, memory_order_acquire);
     int all_drained = 0;
     if (for_exit && !revoked) {
-        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:1000];
-        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:1000];
-        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:200];
-        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:200];
+        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:2500];
+        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:2500];
+        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:300];
+        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:300];
         if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) [ap_done_ev waitUntilSignaledValue:ap_done_seq timeoutMS:500];
         all_drained = 1;
         if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
         if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
         if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) all_drained = 0;
         if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) all_drained = 0;
+        if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) all_drained = 0;
     }
 
     // Ensure async present worker is idle before ending residency so it cannot
@@ -6194,7 +6242,10 @@ ap_done_wait:
     u64 max_c = s0 > c0 ? s0 : c0;
     u64 bumped = 0;
     bumped += (u64)bump_shared_event(event, max_d + 1024);
-    if (!all_drained || revoked) {
+    // During process exit, never submit a fresh `order_recovery_queue` command
+    // buffer via `order_release` right before ending residency and exiting:
+    // an unwaited CB on exit can wedge AGXDeviceUserClient in kernel `?E`.
+    if (!for_exit && (!all_drained || revoked)) {
         bumped += (u64)order_release(queue_order_seq + 1024);
     } else {
         bumped += (u64)bump_shared_event(queue_order_event, queue_order_seq + 1024);
@@ -6207,7 +6258,14 @@ ap_done_wait:
     bumped += (u64)bump_shared_event(ap_done_ev, ap_done_seq + 1024);
     if (s0 > 0) mark_serial_done(s0);
 
-    if ((!all_drained || revoked) && bumped > 0) {
+    if (for_exit && !all_drained && !revoked) {
+        // Give any CBs unblocked by the event bumps a chance to retire cleanly
+        // before detaching residency sets or dropping heap references.
+        usleep(100000);
+        all_drained = 1;
+        if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
+        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
+    } else if ((!all_drained || revoked) && bumped > 0) {
         usleep(25000);
     }
 
@@ -6230,8 +6288,10 @@ ap_done_wait:
             for (int si = 0; si < 4; si++) {
                 if (sets[si]) {
                     [sets[si] endResidency];
-                    [sets[si] removeAllAllocations];
-                    [sets[si] commit];
+                    if (all_drained || !for_exit) {
+                        [sets[si] removeAllAllocations];
+                        [sets[si] commit];
+                    }
                 }
             }
             residency_added = 0;
@@ -6246,7 +6306,7 @@ ap_done_wait:
         }
         os_unfair_lock_unlock(&residency_lock);
     }
-    if (for_exit) {
+    if (for_exit && all_drained) {
         if (trylock_unfair_ms(&tex_heap_lock, 200)) {
             [tex_heaps removeAllObjects];
             [tex_heaps_small removeAllObjects];
