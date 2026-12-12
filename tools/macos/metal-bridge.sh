@@ -35,6 +35,7 @@ so_tmp="$tmp_dir/macbox_metal.so"
 dll_tmp="$tmp_dir/macbox_metal.dll"
 trap 'rm -rf "$tmp_dir"' EXIT
 sh "$(dirname "$0")/metal-bridge-mtl4.sh" pipe > "$tmp_dir/mtl4_pipeline.h"
+sh "$(dirname "$0")/metal-bridge-mtl4-cmd.sh" > "$tmp_dir/mtl4_cmd.h"
 
 {
 cat <<'OBJC'

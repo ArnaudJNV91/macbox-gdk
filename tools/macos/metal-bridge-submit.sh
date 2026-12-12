@@ -64,9 +64,11 @@ static int adjacent_clear_kills_color_store(const u64 *o, const u64 *w, u64 word
 // gets the number the completion word reaches when the GPU has finished it.
 // `bad` names the word where decoding stopped, when it did.
 struct submit_args { u64 stream, words, ok, serial, bad, flags, drains, drain_empty, drain_ns; };
+#include "mtl4_cmd.h"
 static NTSTATUS submit(void *p)
 {
     pcore_promote_thread_once();
+    if (mtl4_cmd_active()) return submit_mtl4((struct submit_args *)p);
     struct submit_args *a = p;
     a->drains = 0;
     a->drain_empty = 0;
@@ -6214,6 +6216,7 @@ ap_done_wait:
         usleep(25000);
     }
 
+    mtl4_cmd_teardown();
     if (atomic_load_explicit(&residency_ended, memory_order_acquire) == 0) {
         id<MTLCommandQueue> queues[4] = { queue, compute_queue, rt_queue, ap_queue };
         id<MTLResidencySet> sets[4] = { residency, residency_wraps, residency_recent, residency_rt };

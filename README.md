@@ -291,6 +291,8 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METAL_REQ_TPG` | `0`, `1` | `1` | Set `requiredThreadsPerThreadgroup` on compute and mesh pipeline descriptors (macOS 26+). |
 | `MACBOX_METAL_FWD_PROGRESS` | `0`, `weak`, `strong` | `0` | Compute pipeline `forwardProgressUsage` hint (macOS 27+). |
 | `MACBOX_METAL_CONTENTION_RELIEF` | `0`, `none`, `weak`, `strong` | `0` | Compute pipeline `contentionRelief` hint (macOS 27+). |
+| `MACBOX_METAL4_CMD` | `0`, `1` | `0` | Opt-in native Metal 4 command encoding (`MTL4CommandQueue`, unified compute+blit encoder, `MTL4ArgumentTable`, and inline `MTL4FXTemporalScaler`/`MTL4FXSpatialScaler`) on macOS 26+. |
+| `MACBOX_MTL4_SYNC_MODE` | `fence`, `queue`, `both` | `fence` | Cross-encoder synchronization mode for `MACBOX_METAL4_CMD=1`. |
 
 ### Shader Translation & Wave64 Lowering
 | Variable | Values | Default | Description |
