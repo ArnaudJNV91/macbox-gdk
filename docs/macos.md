@@ -202,6 +202,9 @@ performance preset.
 On the Metal backend, MacBox uses macOS Game Controller for native gamepad
 input and Core Haptics for rumble, including DualShock 4 controllers that
 expose haptic actuators. `MACBOX_PAD_RUMBLE=0` disables controller vibration.
+A title profile (`MACBOX_TITLE_HOOKS`) with a `[pad_effects]` section also passes
+the title's adaptive trigger and light bar effects on to a DualSense;
+`MACBOX_PAD_EFFECTS=0` leaves them out.
 
 Wine is built with SDL2 (`tools/macos/build-deps.sh`). Wireless Xbox controllers work out of the box. For DualShock 4 / DualSense controllers, if HID input conflicts with SDL2, disable hidraw in the Wine prefix registry (`HKLM\System\CurrentControlSet\Services\WineBus` → `DisableHidraw = 1`).
 

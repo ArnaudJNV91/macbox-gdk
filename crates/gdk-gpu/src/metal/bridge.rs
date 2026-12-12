@@ -20,7 +20,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 
 /// The library's version of the entries, structs and stream commands;
 /// raised with any change (tools/macos/metal-bridge.sh has the same).
-pub(crate) const ABI: u64 = 39;
+pub(crate) const ABI: u64 = 40;
 
 /// The library's entries, by their index in `__wine_unix_call_funcs`.
 #[derive(Clone, Copy, Debug)]
@@ -59,6 +59,7 @@ pub(crate) enum Call {
     VmDetach = 28,
     HostMemory = 29,
     RumbleGamepad = 30,
+    GamepadEffect = 31,
 }
 
 /// Request to drain/unblock Metal queues and end residency before process exit
@@ -276,6 +277,16 @@ pub(crate) struct RumbleGamepadArgs {
     pub(crate) low: u64,
     pub(crate) high: u64,
     pub(crate) native: u64,
+}
+
+/// A native controller's adaptive trigger or light (`gamepad_effect`), and
+/// whether any connected controller has that part.
+#[repr(C)]
+pub(crate) struct GamepadEffectArgs {
+    pub(crate) target: u64,
+    pub(crate) kind: u64,
+    pub(crate) native: u64,
+    pub(crate) v: [f64; 12],
 }
 
 /// Accumulated native AppKit relative mouse input (`poll_mouse`).
