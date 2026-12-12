@@ -404,6 +404,17 @@ pub(crate) fn under_wine() -> bool {
     *WINE.get_or_init(shader_cache::under_wine)
 }
 
+/// [`shader_cache::runtime_options`], computed once per process. Every option
+/// is fixed by process environment and Wine detection; caching it here avoids
+/// calling [`shader_cache::under_wine`] (which acquires Wine's loader lock) on
+/// every shader translation across concurrent pipeline workers without changing
+/// `shader_cache.rs` and invalidating existing shader caches.
+#[cfg(windows)]
+pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
+    static OPTIONS: std::sync::OnceLock<gdk_shader::emit::Options> = std::sync::OnceLock::new();
+    *OPTIONS.get_or_init(shader_cache::runtime_options)
+}
+
 /// A whole file, read without asking for its size or other metadata.
 /// `std::fs::read` and `read_to_end` call `File::metadata`, which Wine
 /// answers with `NtQueryVolumeInformationFile`: an ioctl to its mount
