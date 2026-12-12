@@ -4550,13 +4550,16 @@ static NTSTATUS archive_stats(void *p)
 {
     struct archive_stats_args *a = p;
     if (a->flush && archive_save_queue) {
-        dispatch_sync(archive_save_queue, ^{
+        if (archive_save_group) {
+            dispatch_group_wait(archive_save_group, DISPATCH_TIME_FOREVER);
+        }
+        dispatch_barrier_sync(archive_save_queue, ^{
             @autoreleasepool {
                 save_archive_on_queue();
             }
         });
     }
-    if (a->flush && prebuild_mode()) {
+    if (a->flush && prebuild_mode() && !mtl4_compiler_active) {
         prebuild_flush_all_slots();
     }
     a->enabled = archive_write_enabled();
