@@ -3590,12 +3590,9 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
             // A typed access must find a texture buffer: id 0 faults the GPU
             // where D3D12's null view takes it. A stand-in of the format's
             // kind reads 0 and takes the writes.
-            Err(why) => {
-                if why == 3 && at + offset != 0 {
-                    meta.missed_va = at + offset;
-                }
-                return Entry { view: stand, ..entry };
-            }
+            // The lookup above already recorded a missing start. Keep a
+            // missing tail even when the prefix holds less than one texel.
+            Err(_) => return Entry { view: stand, ..entry },
         }
     }
     // A raw or structured view: the console keeps a format in every buffer
@@ -4343,7 +4340,11 @@ fn typed_view(
     if avail < size {
         // Re-mirror this slot if tail pages arrive later, while reading the valid prefix now.
         if address != 0 {
-            meta.missed_va = address.saturating_add(avail);
+            // A failed span returns just the first wrap, even when the
+            // next wrap is present. If the gap closed since translation,
+            // keep a retry address for the wrap-epoch check in the caller.
+            let tail = address.saturating_add(avail);
+            meta.missed_va = crate::metal::memory::first_gap(tail, size - avail).unwrap_or(tail);
         }
         if avail < bytes {
             return Err(3);
@@ -5822,6 +5823,60 @@ mod tests {
         assert!(forgotten() > before);
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    fn check_typed_tail(pages: usize, format: u32, first: u32, count: u32, prefix: u64, full: u64) {
+        const PAGE: usize = 1 << 16;
+        let Some(heap) = MetalHeap::new(false, 1) else {
+            println!("SKIPPED check_typed_tail: no Metal bridge");
+            return;
+        };
+        let size = (pages + 1) * PAGE;
+        // SAFETY: fresh read/write allocation for our synthetic buffer.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        for i in 0..pages {
+            crate::metal::memory::wrap(at + i * PAGE, PAGE);
+        }
+        let mut resource = [0u32; 14];
+        (resource[0], resource[4]) = (1, size as u32);
+        let mut desc = [0u32; 16];
+        (desc[0], desc[1], desc[2], desc[4], desc[6]) = (format, 1, 0x1688, first, count);
+        (desc[10], desc[11]) = (at as u32, (at >> 32) as u32);
+        let mut record = [0u32; 4];
+        let handle = record.as_mut_ptr() as u64;
+        super::super::record(handle, View::Placed(false, resource, desc));
+        heap.mirror(0, handle);
+        // SAFETY: slot zero is in our heap, with no concurrent writer.
+        let before = unsafe { heap.entries.read() };
+        crate::metal::memory::wrap(at + pages * PAGE, PAGE);
+        let woken = heap.keys[0].load(Ordering::Acquire) == FORGOTTEN_KEY;
+        heap.sync_forgotten(handle, 16);
+        // SAFETY: as above, after synchronous re-mirroring of the same record.
+        let after = unsafe { heap.entries.read() };
+        drop(heap);
+        for i in (0..=pages).rev() {
+            crate::metal::memory::unwrap(at + i * PAGE, 0);
+        }
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(before.metadata, prefix);
+        assert!(woken, "the missing page arrived without changing the descriptor");
+        assert_eq!(after.metadata, full);
+        assert_ne!(after.view, 0);
+        assert_ne!(after.view, stand_in(format).unwrap());
+    }
+
+    #[test]
+    fn rgb32_with_a_split_first_texel_wakes_on_the_tail_page() {
+        // 5461 * 12 = 65532: only four bytes of the first texel fit.
+        check_typed_tail(1, 6, 5461, 1, 4, 12);
+    }
+
+    #[test]
+    fn a_typed_view_over_two_wraps_wakes_on_the_missing_third_page() {
+        // Three pages of RGBA32F. A failed span returns only the first.
+        check_typed_tail(2, 2, 0, 12288, 1 << 16, 3 << 16);
     }
 
     /// A typed view over a range that only its first page is wrapped for
