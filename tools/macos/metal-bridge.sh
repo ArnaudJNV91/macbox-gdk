@@ -63,6 +63,7 @@ cat <<'OBJC'
 #include <IOKit/IOKitLib.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <notify.h>
 #include <objc/message.h>
@@ -201,6 +202,7 @@ static int order_release(u64 seq)
     return bumped;
 }
 static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res);
+static void install_signal_teardown_once(void);
 static void gpu_error(NSError *e)
 {
     if (e && [e.domain isEqualToString:MTLCommandBufferErrorDomain]
@@ -1625,6 +1627,7 @@ static NTSTATUS init(void *p)
             if (error_info_level() >= 2)
                 fprintf(stderr, "macbox_metal: warning: MACBOX_METAL_ERROR_INFO >= 2 splits compute encoders and can significantly reduce performance; disable it for benchmarks\n");
             device = MTLCreateSystemDefaultDevice();
+            install_signal_teardown_once();
             queue = [device newCommandQueueWithMaxCommandBufferCount:256];
             event = [device newSharedEvent];
             queue_order_event = [device newSharedEvent];

@@ -364,8 +364,22 @@ WINESERVER="$(dirname "$WINE")/wineserver"
 SESSIONS="$WINEPREFIX/.macbox-sessions"
 mkdir -p "$SESSIONS"
 : > "$SESSIONS/$$"
+WINE_PID=""
 end_prefix() {
     trap - EXIT INT TERM HUP
+    # Ask the title's Wine process to exit cleanly FIRST so macbox_metal's
+    # signal teardown drains in-flight command buffers, bumps MTLSharedEvents,
+    # and ends MTLResidencySets BEFORE wineserver -k sends SIGKILL. Hard-killing
+    # a process with active Metal residency/events wedges AGXDeviceUserClient in
+    # uninterruptible ?E (ghost GPU memory until reboot) on macOS 27.
+    if [ -n "$WINE_PID" ] && kill -0 "$WINE_PID" 2> /dev/null; then
+        kill -TERM "$WINE_PID" 2> /dev/null || true
+        wtries=0
+        while kill -0 "$WINE_PID" 2> /dev/null && [ "$wtries" -lt 60 ]; do
+            sleep 0.1
+            wtries=$((wtries + 1))
+        done
+    fi
     rm -f "$SESSIONS/$$"
     for session in "$SESSIONS"/*; do
         [ -e "$session" ] || continue
@@ -403,6 +417,8 @@ if [ "${MACBOX_TASKPOLICY:-1}" != 0 ] && [ -x /usr/sbin/taskpolicy ]; then
 else
     "$WINE" "$target_dir/$TARGET/release/gdk-run.exe" "$@" <&0 &
 fi
+WINE_PID=$!
 status=0
-wait $! || status=$?
+wait "$WINE_PID" || status=$?
+WINE_PID=""
 exit "$status"

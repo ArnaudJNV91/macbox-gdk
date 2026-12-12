@@ -6154,16 +6154,36 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     int revoked = atomic_load_explicit(&gpu_revoked, memory_order_acquire);
     int all_drained = 0;
     if (for_exit && !revoked) {
-        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:250];
-        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:250];
-        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:100];
-        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:100];
+        if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:1000];
+        if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:1000];
+        if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:200];
+        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:200];
+        if (ap_done_ev && ap_done_seq > 0 && ap_done_ev.signaledValue < ap_done_seq) [ap_done_ev waitUntilSignaledValue:ap_done_seq timeoutMS:500];
         all_drained = 1;
         if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
         if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
         if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) all_drained = 0;
         if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) all_drained = 0;
     }
+
+    // Ensure async present worker is idle before ending residency so it cannot
+    // submit a command buffer referencing unresident allocations during exit.
+    if (for_exit && ap_started && trylock_mutex_ms(&ap_lock, 300)) {
+        u64 ap_deadline = now_ns() + 300000000ull;
+        while (ap_working && now_ns() < ap_deadline) {
+            pthread_mutex_unlock(&ap_lock);
+            usleep(2000);
+            if (!trylock_mutex_ms(&ap_lock, 50)) goto ap_done_wait;
+        }
+        ap_has_job = 0;
+        ap_pending.out_c = nil;
+        ap_pending.cur_c = nil;
+        ap_pending.ov_c = nil;
+        ap_pending.pov_c = nil;
+        ap_pending.pipe = nil;
+        pthread_mutex_unlock(&ap_lock);
+    }
+ap_done_wait:
 
     s0 = last_serial;
     d0 = last_direct_serial;
@@ -6188,9 +6208,9 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     }
 
     if (atomic_load_explicit(&residency_ended, memory_order_acquire) == 0) {
-        id<MTLCommandQueue> queues[3] = { queue, compute_queue, rt_queue };
+        id<MTLCommandQueue> queues[4] = { queue, compute_queue, rt_queue, ap_queue };
         id<MTLResidencySet> sets[4] = { residency, residency_wraps, residency_recent, residency_rt };
-        for (int qi = 0; qi < 3; qi++) {
+        for (int qi = 0; qi < 4; qi++) {
             if (!queues[qi]) continue;
             for (int si = 0; si < 4; si++) {
                 if (sets[si]) [queues[qi] removeResidencySet:sets[si]];
@@ -6221,6 +6241,19 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
             ended_res = 1;
         }
         os_unfair_lock_unlock(&residency_lock);
+    }
+    if (for_exit) {
+        if (trylock_unfair_ms(&tex_heap_lock, 200)) {
+            [tex_heaps removeAllObjects];
+            [tex_heaps_small removeAllObjects];
+            [rt_heaps removeAllObjects];
+            [rt_heaps_small removeAllObjects];
+            os_unfair_lock_unlock(&tex_heap_lock);
+        }
+        if (trylock_unfair_ms(&buf_heap_lock, 200)) {
+            [buf_heaps removeAllObjects];
+            os_unfair_lock_unlock(&buf_heap_lock);
+        }
     }
 
     static _Atomic int app_nap_ended;
@@ -6275,6 +6308,69 @@ static void metal_bridge_destructor(void)
             teardown_gpu_state("library unload", 1, NULL, NULL, NULL);
         }
     }
+}
+
+// Async-signal-safe SIGTERM/SIGINT/SIGHUP GPU teardown: Wine's default signal
+// path terminates without running destructors, which leaves active Metal
+// residency sets and MTLSharedEvent waits wedged in AGXDeviceUserClient (?E).
+// Catching termination signals via a self-pipe lets a normal thread drain
+// in-flight work, bump all shared events, and end residency cleanly before exit.
+static int teardown_sig_pipe[2] = { -1, -1 };
+static _Atomic int teardown_sig_installed;
+
+static void teardown_sig_handler(int sig)
+{
+    unsigned char b = (unsigned char)(sig & 0xff);
+    int fd = teardown_sig_pipe[1];
+    if (fd >= 0) {
+        ssize_t ignored = write(fd, &b, 1);
+        (void)ignored;
+    }
+}
+
+static void *teardown_sig_thread(void *arg)
+{
+    (void)arg;
+    pthread_setname_np("macbox metal sigwait");
+    unsigned char sig = 0;
+    for (;;) {
+        ssize_t n = read(teardown_sig_pipe[0], &sig, 1);
+        if (n == 1) break;
+        if (n < 0 && errno == EINTR) continue;
+        return NULL;
+    }
+    @autoreleasepool {
+        teardown_gpu_state("signal", 1, NULL, NULL, NULL);
+    }
+    _exit(128 + (int)sig);
+}
+
+static void install_signal_teardown_once(void)
+{
+    if (atomic_exchange(&teardown_sig_installed, 1) != 0) return;
+    if (pipe(teardown_sig_pipe) != 0) {
+        teardown_sig_pipe[0] = teardown_sig_pipe[1] = -1;
+        return;
+    }
+    fcntl(teardown_sig_pipe[0], F_SETFD, FD_CLOEXEC);
+    fcntl(teardown_sig_pipe[1], F_SETFD, FD_CLOEXEC);
+    int fl = fcntl(teardown_sig_pipe[1], F_GETFL, 0);
+    if (fl >= 0) fcntl(teardown_sig_pipe[1], F_SETFL, fl | O_NONBLOCK);
+    pthread_t th;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &attr, teardown_sig_thread, NULL) == 0) {
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = teardown_sig_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
+        sigaction(SIGHUP, &sa, NULL);
+    }
+    pthread_attr_destroy(&attr);
 }
 
 // 27: alias `[src, src + size)` onto `[target, target + size)` in this task via mach_vm_remap.
