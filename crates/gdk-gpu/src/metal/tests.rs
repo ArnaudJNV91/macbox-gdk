@@ -657,6 +657,171 @@ fn mtl4_conc_phase(phase: &str) {
     }
 }
 
+const MTL4_CMD_PHASE: &str = "MACBOX_TEST_MTL4_CMD_PHASE";
+
+#[test]
+fn mtl4_cmd_unified_compute_blit_render_and_drain() {
+    const NAME: &str = "mtl4_cmd_unified_compute_blit_render_and_drain";
+    if let Ok(phase) = std::env::var(MTL4_CMD_PHASE) {
+        assert_eq!(phase, "run");
+        let m = metal().expect("the child has the bridge");
+        let errors_before = m.errors();
+
+        let mem = Memory::new(256 << 10);
+        let w = m.wrap(mem.at, mem.len).expect("wrap");
+
+        let msl = r#"
+#include <metal_stdlib>
+using namespace metal;
+kernel void main_cs(device const uint *src [[buffer(0)]], device uint *dst [[buffer(1)]], uint id [[thread_position_in_grid]]) {
+    dst[id] = src[id] ^ 0x5a5a5a5au;
+}
+"#;
+        let pipe = m.compute_pipeline_msl(msl, [1, 1, 1]).expect("msl compute");
+
+        let tex_a = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::RGBA8_UNORM, width: 16, height: 16, usage: 1 | 2, storage: 0, ..Default::default() })
+            .expect("tex_a");
+        let tex_b = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::RGBA8_UNORM, width: 16, height: 16, usage: 1 | 2, storage: 0, ..Default::default() })
+            .expect("tex_b");
+
+        let mut s = Stream::default();
+        // Unified ce4 blit coalescing + hazard: fill -> barrier -> copy -> drain(false)
+        s.fill(w.handle, 0x0_0000, 0x1000, 0x33);
+        s.fill(w.handle, 0x1_0000, 0x1000, 0x77);
+        s.barrier();
+        s.copy((w.handle, 0x0_0000), (w.handle, 0x2_0000), 0x100);
+        s.drain(false);
+        // Compute dispatch reading copied data and writing XOR'd words into a separate buffer
+        let dst_mem = Memory::new(64 << 10);
+        let dst_w = m.wrap(dst_mem.at, dst_mem.len).expect("wrap dst");
+        s.dispatch(pipe.handle, pipe.threads, (w.handle, dst_w.handle), &[], [64, 1, 1]);
+        s.drain(true);
+        // Upload -> copy_texture -> download round-trip
+        s.upload(w.handle, 0x1_0000, 64, 64 * 16, tex_a.handle, 0, 0, [0; 3], [16, 16, 1]);
+        s.barrier();
+        s.copy_texture((tex_a.handle, 0, 0), [0; 3], [16, 16, 1], (tex_b.handle, 0, 0), [0; 3]);
+        s.barrier();
+        s.download(tex_b.handle, 0, 0, [0; 3], [16, 16, 1], w.handle, 0x3_0000, 64, 64 * 16);
+        // Clear UAV buffer mode 0
+        s.clear_uav(0, w.handle, 0x3_8000, 16 | (1u64 << 32), 0, [0x11223344, 0, 0, 0]);
+
+        let serial = m.submit(&mut s).expect("mtl4 submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "mtl4 submit timed out");
+        assert_eq!(m.errors(), errors_before, "mtl4 submit produced GPU errors");
+
+        let b = mem.bytes();
+        assert!(b[0x2_0000..0x2_0100].iter().all(|&x| x == 0x33), "copy mismatch");
+        assert!(dst_mem.words()[..64].iter().all(|&x| x == (0x3333_3333u32 ^ 0x5a5a_5a5au32)), "dispatch mismatch");
+        assert!(b[0x3_0000..0x3_0400].iter().all(|&x| x == 0x77), "texture upload/copy/download mismatch");
+        assert!(mem.words()[0x3_8000 / 4..0x3_8000 / 4 + 16].iter().all(|&x| x == 0x1122_3344), "clear_uav mismatch");
+
+        for h in [w.handle, dst_w.handle, pipe.handle, tex_a.handle, tex_b.handle] {
+            m.release(h);
+        }
+        return;
+    }
+    let Some(_m) = bridge(NAME) else { return };
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(&exe)
+        .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+        .env(MTL4_CMD_PHASE, "run")
+        .env("MACBOX_METAL4_CMD", "1")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "mtl4 cmd test failed:\n{text}");
+}
+
+#[cfg(macbox_dxc_metal)]
+const MTL4_UPSCALER_PHASE: &str = "MACBOX_TEST_MTL4_UPSCALER_PHASE";
+
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn mtl4_cmd_inline_temporal_upscaler_and_indirect_draws() {
+    const NAME: &str = "mtl4_cmd_inline_temporal_upscaler_and_indirect_draws";
+    if let Ok(phase) = std::env::var(MTL4_UPSCALER_PHASE) {
+        assert_eq!(phase, "run");
+        let m = metal().expect("the child has the bridge");
+        let errors_before = m.errors();
+
+        // 1) Inline MTL4FXTemporalScaler (64x64 -> 128x128 packing RGB9E5)
+        let (in_w, in_h, out_w, out_h) = (64u32, 64u32, 128u32, 128u32);
+        let color = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::RGBA16_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0, ..Default::default() })
+            .expect("color");
+        let depth = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::R32_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0, ..Default::default() })
+            .expect("depth");
+        let motion = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::RG16_FLOAT, width: u64::from(in_w), height: u64::from(in_h), usage: 1, storage: 0, ..Default::default() })
+            .expect("motion");
+        let dst = m
+            .texture(TextureArgs { kind: texture::kind::TWO, format: format::mtl::R32_UINT, width: u64::from(out_w), height: u64::from(out_h), usage: 1 | 2 | 16, storage: 0, ..Default::default() })
+            .expect("dst");
+        let mut color_px = vec![0u16; (in_w * in_h * 4) as usize];
+        for px in color_px.chunks_exact_mut(4) {
+            px.copy_from_slice(&[0x3c00, 0x3800, 0x3400, 0x3c00]);
+        }
+        let mut depth_px = vec![0.5f32; (in_w * in_h) as usize];
+        let mut motion_px = vec![0u16; (in_w * in_h * 2) as usize];
+        m.texture_region(color.handle, true, (in_w, in_h), color_px.as_mut_ptr().cast(), (in_w * 8) as usize);
+        m.texture_region(depth.handle, true, (in_w, in_h), depth_px.as_mut_ptr().cast(), (in_w * 4) as usize);
+        m.texture_region(motion.handle, true, (in_w, in_h), motion_px.as_mut_ptr().cast(), (in_w * 4) as usize);
+        let mut s = Stream::default();
+        for (frame, jitter) in [(0usize, [0.0f32, 0.0]), (1, [0.25, -0.1667])] {
+            let flags = (0x01u64 | 0x08 | 0x20) | (u64::from(frame == 0) << 16);
+            s.temporal_upscale(
+                color.handle, depth.handle, motion.handle, 0, 0, dst.handle,
+                [in_w, in_h], [out_w, out_h], [in_w, in_h], jitter, [1.0, 1.0], 1.0, 0.0, [0.1, 1000.0, 60.0, 1.0 / 30.0], flags,
+            );
+        }
+        let serial = m.submit(&mut s).expect("submit temporal");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "temporal timed out");
+        let mut packed = vec![0u32; (out_w * out_h) as usize];
+        m.texture_region(dst.handle, false, (out_w, out_h), packed.as_mut_ptr().cast(), (out_w * 4) as usize);
+        let w_px = packed[(64 * out_w + 64) as usize];
+        let scale = f32::exp2(((w_px >> 27) as i32 - 24) as f32);
+        let center = [(w_px & 0x1ff) as f32 * scale, ((w_px >> 9) & 0x1ff) as f32 * scale, ((w_px >> 18) & 0x1ff) as f32 * scale];
+        let want = [1.0f32, 0.5, 0.25];
+        for c in 0..3 {
+            assert!((center[c] - want[c]).abs() < 0.08, "center={center:?} want={want:?}");
+        }
+        for h in [color.handle, depth.handle, motion.handle, dst.handle] {
+            m.release(h);
+        }
+
+        // 2) Vertex + mesh render passes (including RGB10A2 packed target) + converter compute binding
+        draw_triangle(NAME, false, None, format::mtl::RGB10A2_UNORM);
+        draw_triangle(NAME, true, None, format::mtl::RGBA8_UNORM);
+        run_binding(m, BINDING, NAME);
+        assert_eq!(m.errors(), errors_before, "mtl4 upscaler/draw produced GPU errors");
+        return;
+    }
+    let Some(m) = bridge(NAME) else { return };
+    match m.compute_pipeline(BINDING, false) {
+        Ok(p) => m.release(p.handle),
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {NAME}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    }
+    let exe = std::env::current_exe().unwrap();
+    let out = std::process::Command::new(&exe)
+        .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+        .env(MTL4_UPSCALER_PHASE, "run")
+        .env("MACBOX_METAL4_CMD", "1")
+        .output()
+        .unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success() && text.contains("1 passed"), "mtl4 upscaler test failed:\n{text}");
+    if text.contains("Metal 4 native command encoding active") {
+        assert!(text.contains("backend=metal4-inline"), "expected inline Metal4FX temporal scaler:\n{text}");
+    }
+}
+
 /// The converter runtime's heap entry: GPU address, texture view id, metadata.
 #[cfg(macbox_dxc_metal)]
 #[repr(C)]

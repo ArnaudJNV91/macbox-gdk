@@ -101,6 +101,8 @@ This builds `target/metal/x86_64-unix/macbox_metal.so` and `target/metal/x86_64-
 | `MACBOX_METAL_REQ_TPG=0\|1` | Pass `requiredThreadsPerThreadgroup` on compute and mesh pipeline descriptors on macOS 26+ (default `1`). |
 | `MACBOX_METAL_FWD_PROGRESS=0\|weak\|strong` | Compute pipeline `forwardProgressUsage` hint on macOS 27+ (`0`/unset leaves default, `weak`, `strong`). |
 | `MACBOX_METAL_CONTENTION_RELIEF=0\|none\|weak\|strong` | Compute pipeline `contentionRelief` hint on macOS 27+ (`0`/unset leaves default, `none`, `weak`, `strong`). |
+| `MACBOX_METAL4_CMD=0\|1` | Opt-in native Metal 4 command encoding (`MTL4CommandQueue`, reusable `MTL4CommandAllocator`/`MTL4CommandBuffer` ring, `MTL4ArgumentTable`, unified compute+blit `MTL4ComputeCommandEncoder`, `MTL4RenderCommandEncoder`, and inline `MTL4FXTemporalScaler`/`MTL4FXSpatialScaler`) on macOS 26+ (default `0`). |
+| `MACBOX_MTL4_SYNC_MODE=fence\|queue\|both` | Cross-encoder synchronization mode when `MACBOX_METAL4_CMD=1` (`fence` default, `queue`, or `both`). |
 | `MACBOX_METAL_NO_CACHE=1` | Disable the MacBox Metal disk cache |
 | `MACBOX_METAL_SERIAL_COMPUTE=0\|direct\|pipeline\|1` | Compute encoder sync mode (default `0`: concurrent, only the title's barriers order dispatches; `direct`: also a barrier on direct compute pipeline switches; `pipeline`: a barrier on every compute pipeline switch; `1`: strict serial) |
 | `MACBOX_METAL_CONSERVATIVE=3\|5\|1` | Conservative rasterization emulation: a draw whose pipeline asks for it is repeated at sub-pixel viewport offsets, this many samples per axis (default `3`, half-pixel steps; `5`, quarter-pixel; `1` off). Metal has no conservative rasterization; without it, tile-resolution light binning drops lights from whole screen tiles |
