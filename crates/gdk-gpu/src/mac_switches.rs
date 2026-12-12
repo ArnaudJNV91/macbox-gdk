@@ -724,9 +724,10 @@ pub(crate) fn fast_fp() -> bool {
 }
 
 /// Apple Silicon AGX VALU lowering mode (`gdk_shader::emit::Options::agx_fast_valu`):
-/// `1` by default on native Metal when `fast_fp` is enabled (`MACBOX_AGX_FAST_VALU=0`
-/// disables it; `2` also lowers `v_mul_legacy_f32` without zero guards outside
-/// non-finite producer cones).
+/// opt-in (`0` by default) until the in-world compute GPU regression observed
+/// with mode `1` is isolated (`MACBOX_AGX_FAST_VALU=1` enables it; `2` also
+/// lowers `v_mul_legacy_f32` without zero guards outside non-finite producer
+/// cones).
 pub(crate) fn agx_fast_valu() -> u8 {
     static MODE: OnceLock<u8> = OnceLock::new();
     *MODE.get_or_init(|| {
@@ -738,10 +739,9 @@ pub(crate) fn agx_fast_valu() -> u8 {
             .as_deref()
             .map(str::trim)
         {
-            Some("0") => 0,
             Some("1") => 1,
             Some("2") => 2,
-            _ => u8::from(!cfg!(test) && metal_default()),
+            _ => 0,
         };
         if mode != 0 {
             tracing::info!(
