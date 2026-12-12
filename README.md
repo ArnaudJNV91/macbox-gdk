@@ -49,7 +49,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 ### Optional: Native ARM64 Wine 12 + ARM64EC (FEX or Apple CrossArchitecture — Zero Rosetta)
 
-On **macOS 27+**, MacBox can also run `gdk-run.exe` natively as an **ARM64EC** binary inside upstream **ARM64 Wine 12** using either **FEX (`hadron-plus-perf`)** or Apple's **`CrossArchitecture.framework` (`libcrossarchitecture.dll`)** for x86-64 title code — removing Rosetta 2 completely.
+On **macOS 27+**, MacBox can also run `gdk-run.exe` natively as an **ARM64EC** binary inside upstream **ARM64 Wine 12** using either **FEX (`hadron-plus-perf`)** or Apple's **`CrossArchitecture.framework` (`libcrossarchitecture.dll`)** for x86-64 title code — removing Rosetta 2 completely. Using `CrossArchitecture.framework` instead of FEX requires **Apple Game Porting Toolkit 4.0 beta 4+** (see `docs/macos-arm64.md` for staging and Wine registry setup).
 
 High-level setup (see **[`docs/macos-arm64.md`](docs/macos-arm64.md)** for full step-by-step instructions, signing profile setup, and troubleshooting):
 

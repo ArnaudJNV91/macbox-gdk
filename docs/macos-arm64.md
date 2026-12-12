@@ -20,6 +20,7 @@ With this stack:
 ## Requirements
 
 - **Apple Silicon Mac** running **macOS 27+** (required by Apple's `com.apple.developer.cross-architecture-support` entitlement for ARM64 Wine + FEX).
+- **Apple Game Porting Toolkit 4.0 beta 4+** *(optional, only if using Apple's `CrossArchitecture.framework` instead of FEX)* — downloaded from Apple Developer Downloads; provides `CrossArchitecture.framework`, `libcrossarchitecture.so`, and `libcrossarchitecture.dll`.
 - **Apple Developer account** capable of creating an Explicit App ID and macOS App Development provisioning profile (stock macOS 27 AMFI rejects ad-hoc signing for the cross-architecture entitlement).
 - **Xcode Command Line Tools** (`/usr/bin/clang`, `codesign`, `security`) and **Homebrew**.
 
@@ -152,9 +153,26 @@ MACBOX_WINE_ARM64=1 tools/macos/run.sh run --execute /path/to/your/title.exe --c
 ./macbox.sh --arm64 --no-arm64ec /path/to/your/title.exe
 ```
 
-### Using Apple `CrossArchitecture.framework` Instead of FEX
+### Using Apple `CrossArchitecture.framework` Instead of FEX (GPTK 4.0 beta 4+)
 
-On macOS 27+ hosts with Apple's `libcrossarchitecture.dll` configured as Wine's ARM64EC emulation module (`HKLM\Software\Microsoft\Wow64\arm64x`), MacBox supports `CrossArchitecture.framework` out of the box:
+Using Apple's `CrossArchitecture.framework` (`libcrossarchitecture.dll`) as Wine 12's ARM64EC translator instead of FEX requires **macOS 27+** and **Apple Game Porting Toolkit 4.0 beta 4+** (from Apple Developer Downloads), which supplies `CrossArchitecture.framework`, `libcrossarchitecture.so`, and `libcrossarchitecture.dll`.
+
+1. **Stage the GPTK 4.0 beta 4 CrossArchitecture files** into your built `target/wine-arm64/` installation, preserving Apple's code signatures (`ditto` or `cp -a`):
+   - `CrossArchitecture.framework` → `target/wine-arm64/lib/external/CrossArchitecture.framework` *(matched by `libcrossarchitecture.so`'s `@loader_path/../../external` rpath)*
+   - `libcrossarchitecture.so` → `target/wine-arm64/lib/wine/aarch64-unix/libcrossarchitecture.so`
+   - `libcrossarchitecture.dll` → `target/wine-arm64/lib/wine/aarch64-windows/libcrossarchitecture.dll`
+2. **Select `libcrossarchitecture.dll` in your Wine prefix** (Wine 12's `load_arm64ec_module()` reads the `(Default)` value of `HKLM\Software\Microsoft\Wow64\amd64`):
+   ```bash
+   # Switch prefix from FEX to Apple CrossArchitecture.framework:
+   WINEPREFIX=/path/to/your/wineprefix target/wine-arm64/bin/wine reg add \
+     'HKLM\Software\Microsoft\Wow64\amd64' /ve /t REG_SZ /d libcrossarchitecture.dll /f
+
+   # Switch back to FEX at any time:
+   WINEPREFIX=/path/to/your/wineprefix target/wine-arm64/bin/wine reg add \
+     'HKLM\Software\Microsoft\Wow64\amd64' /ve /t REG_SZ /d xtajit64.dll /f
+   ```
+
+Once configured, MacBox supports `CrossArchitecture.framework` out of the box:
 - `gdk-gpu::watch::crossarch()` detects `libcrossarchitecture.dll` at runtime (`wine host      native arm64 (CrossArch)` in startup logs).
 - `MACBOX_NOP_CLWB` is automatically enabled under `CrossArchitecture.framework` (just like Rosetta 2, where `clwb` faults per write-back loop).
 - `wine-ntdll-arm64ec-reset-insimulation.patch` clears stale `InSimulation == 1` state when `ResetToConsistentState` returns under `libcrossarchitecture.dll`, preventing `NtContinue` from branching ARM64 directly to x86-64 code (zero overhead on FEX).
