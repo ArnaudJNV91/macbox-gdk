@@ -3069,50 +3069,54 @@ pub(crate) fn wait_for_gpu() {
     wait_for_serial(super::queue::pending_token());
 }
 
-/// Waits until the GPU has finished submission token `token` (with the same
-/// error-state bailout as [`wait_for_gpu`]).
+/// Waits until both the GPU and the CPU completion handler (`pay()`) have
+/// finished submission token `token` (with the same error-state bailout as
+/// [`wait_for_gpu`]).
 pub(crate) fn wait_for_serial(token: u64) {
-    let Some(serial) = super::queue::serial_for_token(token) else { return };
-    let Some(m) = super::metal() else { return };
-    let mut last_done = m.completed();
-    if last_done >= serial {
-        super::queue::advance_finished_tokens();
+    if super::queue::token_paid(token) {
         return;
     }
-    let started = std::time::Instant::now();
-    let mut last_progress = started;
-    while last_done < serial {
-        let errors = m.errors();
-        // After an earlier recovered GPU error (`errors > 0`), keep waiting on
-        // the shared event while `completed()` advances (do NOT bail out just
-        // because another recovered fault fired, or because a heavy frame took
-        // >200 ms). When macOS revokes the GPU, `m.wait` returns `serial`
-        // immediately via `gpu_dead()`. Only break early if the queue makes
-        // zero progress for 3 s after an earlier error.
-        let step = if errors > 0 {
-            std::time::Duration::from_millis(100)
-        } else {
-            std::time::Duration::from_secs(2)
-        };
-        let now_done = m.wait(serial, step);
-        if now_done >= serial {
-            break;
+    if let Some(serial) = super::queue::serial_for_token(token) {
+        let Some(m) = super::metal() else { return };
+        let mut last_done = m.completed();
+        if last_done < serial {
+            let started = std::time::Instant::now();
+            let mut last_progress = started;
+            while last_done < serial {
+                let errors = m.errors();
+                // After an earlier recovered GPU error (`errors > 0`), keep waiting on
+                // the shared event while `completed()` advances (do NOT bail out just
+                // because another recovered fault fired, or because a heavy frame took
+                // >200 ms). When macOS revokes the GPU, `m.wait` returns `serial`
+                // immediately via `gpu_dead()`. Only break early if the queue makes
+                // zero progress for 3 s after an earlier error.
+                let step = if errors > 0 {
+                    std::time::Duration::from_millis(100)
+                } else {
+                    std::time::Duration::from_secs(2)
+                };
+                let now_done = m.wait(serial, step);
+                if now_done >= serial {
+                    break;
+                }
+                if now_done > last_done {
+                    last_done = now_done;
+                    last_progress = std::time::Instant::now();
+                } else if errors > 0 && last_progress.elapsed() > std::time::Duration::from_secs(3) {
+                    break;
+                }
+            }
+            let waited = started.elapsed();
+            if waited > std::time::Duration::from_secs(2) {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
+                    tracing::warn!(ms = waited.as_secs_f64() * 1e3, "metal: an unmapping waited over 2 s for the GPU");
+                }
+            }
         }
-        if now_done > last_done {
-            last_done = now_done;
-            last_progress = std::time::Instant::now();
-        } else if errors > 0 && last_progress.elapsed() > std::time::Duration::from_secs(3) {
-            break;
-        }
+        super::queue::advance_finished_tokens();
     }
-    super::queue::advance_finished_tokens();
-    let waited = started.elapsed();
-    if waited > std::time::Duration::from_secs(2) {
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        if SAID.fetch_add(1, Ordering::Relaxed) < 10 {
-            tracing::warn!(ms = waited.as_secs_f64() * 1e3, "metal: an unmapping waited over 2 s for the GPU");
-        }
-    }
+    super::queue::wait_paid(token);
 }
 
 #[derive(Default)]
@@ -3148,17 +3152,28 @@ fn finish_removed(removed: Removed) {
     }
 }
 
-pub(crate) fn unwrap(at: usize, len: usize) {
+/// Size of the OS allocation region starting at `at`, used when `unwrap(at, 0)`
+/// releases an unwrapped allocation while pending CPU writes exist.
+fn region_size(at: usize) -> Option<usize> {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: plain out-struct filled by `VirtualQuery`.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: valid out-pointer of exact size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    (n != 0 && info.RegionSize > 0).then_some(info.RegionSize)
+}
+
+pub(crate) fn unwrap(at: usize, orig_len: usize) {
     let Some(m) = super::metal() else {
         return;
     };
     // Remove deferred pieces and live wraps atomically under `BUILDING -> WRAPS -> DEFERRED_WRAPS`
     // so `evict_cold_unexposed_wraps` cannot move a wrap into `DEFERRED_WRAPS`
     // across a concurrent `unwrap`.
-    let (removed, to_unlock) = {
+    let (removed, to_unlock, cpu_write_token) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        let len = unwrap_len(&map, at, len);
+        let len = unwrap_len(&map, at, orig_len);
         let to_unlock = if DEFERRED_COUNT.load(Ordering::Relaxed) > 0 {
             let mut d = DEFERRED_WRAPS.write().unwrap_or_else(|e| e.into_inner());
             remove_deferred_in(&mut d, at, len)
@@ -3166,16 +3181,28 @@ pub(crate) fn unwrap(at: usize, len: usize) {
             Vec::new()
         };
         let removed = remove_in(&mut map, at, len);
-        (removed, to_unlock)
+        let check_len = if orig_len == 0 && len == 1 && super::queue::has_pending_cpu_writes() {
+            region_size(at).unwrap_or(1)
+        } else {
+            len.max(1)
+        };
+        let cpu_write_token = super::queue::pending_cpu_write_token(&[(at, at.saturating_add(check_len))]);
+        (removed, to_unlock, cpu_write_token)
     };
     for (s, l) in to_unlock {
         m.munlock_range(s, l);
     }
+    let waited_all = removed.needs_wait;
     if !removed.is_empty() {
         // The title gives the pages to other data once its unmapping returns:
         // remove first so no newly submitted work can resolve them, then drain
         // everything already submitted before returning.
         finish_removed(removed);
+    }
+    if !waited_all
+        && let Some(tok) = cpu_write_token
+    {
+        wait_for_serial(tok);
     }
 }
 
@@ -3210,7 +3237,7 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
     let wait_token = if removed.needs_wait {
         // Lock-free FIFO token: never stalls the streaming thread on `flush_submits`.
         let token = super::queue::pending_token();
-        if super::queue::token_finished(token) {
+        if super::queue::token_paid(token) {
             super::pages::free_ids(&removed.ids);
             None
         } else {
@@ -3234,15 +3261,23 @@ fn finish_deferred_removed(removed: Removed) -> Option<u64> {
 /// its backing `MetalPhysicalHeap` buffer stays live and resident until freed,
 /// page-table ids are deferred until in-flight work finishes, and the caller
 /// records the returned serial so any later reuse of the same physical page
-/// waits only if that serial is still running.
+/// waits only if that serial is still running. Any pending CPU completion write
+/// (`write32`/`write64`, `buffer_downloads`, `texbacks`) targeting this virtual
+/// address is drained synchronously before returning so remapping a new
+/// physical page onto the same VA cannot redirect the late write.
 pub(crate) fn unwrap_deferred(at: usize, len: usize) -> Option<u64> {
     super::metal()?;
-    let removed = {
+    let (removed, cpu_write_token) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
         let len = unwrap_len(&map, at, len);
-        remove_in(&mut map, at, len)
+        let removed = remove_in(&mut map, at, len);
+        let cpu_write_token = super::queue::pending_cpu_write_token(&[(at, at.saturating_add(len.max(1)))]);
+        (removed, cpu_write_token)
     };
+    if let Some(tok) = cpu_write_token {
+        wait_for_serial(tok);
+    }
     finish_deferred_removed(removed)
 }
 
@@ -3270,11 +3305,16 @@ pub(crate) fn unwrap_deferred_batch(ranges: &[(usize, usize)]) -> Option<u64> {
             }
         }
     }
-    let removed = {
+    let (removed, cpu_write_token) = {
         let _building = BUILDING.write().unwrap_or_else(|e| e.into_inner());
         let mut map = WRAPS.write().unwrap_or_else(|e| e.into_inner());
-        remove_intervals_in(&mut map, &intervals)
+        let removed = remove_intervals_in(&mut map, &intervals);
+        let cpu_write_token = super::queue::pending_cpu_write_token(&intervals);
+        (removed, cpu_write_token)
     };
+    if let Some(tok) = cpu_write_token {
+        wait_for_serial(tok);
+    }
     finish_deferred_removed(removed)
 }
 
