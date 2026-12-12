@@ -38,11 +38,39 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 ./macbox.sh --preset low-ram /path/to/your/title/executable.exe
 ./macbox.sh --preset balanced --no-fg --data-dir /path/to/data /path/to/your/title/executable.exe
 
+# Optional: run with native ARM64 Wine 12 + ARM64EC (zero Rosetta; see section below)
+./macbox.sh --arm64 /path/to/your/title/executable.exe
+
 # Full flag reference
 ./macbox.sh --help
 ```
 
 *(You can still invoke `tools/macos/run.sh` directly with `MACBOX_*` environment variables if you prefer.)*
+
+### Optional: Native ARM64 Wine 12 + ARM64EC (FEX or Apple CrossArchitecture — Zero Rosetta)
+
+On **macOS 27+**, MacBox can also run `gdk-run.exe` natively as an **ARM64EC** binary inside upstream **ARM64 Wine 12** using either **FEX (`hadron-plus-perf`)** or Apple's **`CrossArchitecture.framework` (`libcrossarchitecture.dll`)** for x86-64 title code — removing Rosetta 2 completely.
+
+High-level setup (see **[`docs/macos-arm64.md`](docs/macos-arm64.md)** for full step-by-step instructions, signing profile setup, and troubleshooting):
+
+```bash
+# 1. Install standalone Apple Metal Shader Converter (arm64/universal -> /usr/local/lib/libmetalirconverter.dylib)
+#    and extract llvm-mingw (ucrt-macos-universal) into target/llvm-mingw.
+
+# 2. Build signed ARM64 Wine 12 + FEX (patches in tools/macos/patches-wine12/ also unlock CrossArchitecture.framework):
+WINE_SIGNING_IDENTITY="Apple Development: Your Name (TEAMID)" \
+WINE_BUNDLE_ID="com.example.macbox.wine" \
+WINE_PROVISIONING_PROFILE="$HOME/.config/macbox-macos/wine-arm64.provisionprofile" \
+  tools/macos/build-wine-arm64.sh
+
+# 3. Build the ARM64 Metal bridge and fetch the cached ARM64EC SDK:
+MACBOX_BRIDGE_ARCH=arm64 sh tools/macos/metal-bridge.sh \
+  target/metal target/llvm-mingw/bin/arm64ec-w64-mingw32-clang
+tools/macos/fetch-arm64ec-sdk.sh
+
+# 4. Launch with native ARM64 Wine 12 + ARM64EC:
+./macbox.sh --arm64 /path/to/your/title/executable.exe
+```
 
 > **Tip — Local SSD & pre-warming:** Keep title packages, caches, and save data outside this repository (the runtime rejects paths inside the source tree) and on a **local SSD** rather than a network share (streaming titles rely heavily on random DirectStorage IOPS). To avoid first-run shader compile stutters, you can pre-warm pipelines into your local cache beforehand:
 > ```bash
@@ -224,6 +252,8 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `MACBOX_GPU` | `metal`, `d3d12` | `metal` | Select native Metal backend (`metal`) or D3DMetal (`d3d12`). |
+| `MACBOX_WINE_ARM64` | `0`, `1` | `0` | Use native ARM64 Wine 12 (`target/wine-arm64`) with FEX or Apple `CrossArchitecture.framework` instead of Rosetta CrossOver Wine (`./macbox.sh --arm64`; see `docs/macos-arm64.md`). |
+| `MACBOX_ARM64EC` | `0`, `1` | auto (`1` on ARM64 when SDK present) | Build and run `gdk-run.exe` as a native `arm64ec-pc-windows-msvc` binary under ARM64 Wine (`0` / `--no-arm64ec` forces x86-64 `gdk-run.exe`). |
 | `MACBOX_WINDOW_MAX` | `WxH` | preset | Cap window dimensions (e.g. `1280x720`, `1920x1080`). |
 | `MACBOX_METAL_RETINA` | `0`, `1` | preset | `1` uses 2× Retina backing scale; `0` uses 1× scale. |
 | `MACBOX_METAL_STRETCH` | `0`, `1` | `0` | `1` stretches presentation to fill window instead of aspect-preserving letterboxing. |

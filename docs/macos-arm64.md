@@ -1,16 +1,16 @@
 # Native ARM64 Wine 12 + FEX + ARM64EC on Apple Silicon macOS
 
-MacBox GDK can run on Apple Silicon **without Rosetta 2** using upstream **ARM64 Wine 12**, the **FEX (`hadron-plus-perf`)** ARM64EC translator, MacBox's native **Metal** backend (`MACBOX_GPU=metal`), and an **ARM64EC** build of `gdk-run.exe` (`arm64ec-pc-windows-msvc`).
+MacBox GDK can run on Apple Silicon **without Rosetta 2** using upstream **ARM64 Wine 12**, either **FEX (`hadron-plus-perf`)** or Apple's **`CrossArchitecture.framework` (`libcrossarchitecture.dll`)** as the ARM64EC x86-64 translator, MacBox's native **Metal** backend (`MACBOX_GPU=metal`), and an **ARM64EC** build of `gdk-run.exe` (`arm64ec-pc-windows-msvc`).
 
 With this stack:
 - **MacBox itself (`gdk-run.exe`)** executes natively on Apple Silicon cores (descriptor sync, texture detiling and hardware ARMv8 AES hashing, inline 64-byte NEON staging copies, `watch::` write tracking, DirectStorage workers, shader translation, and direct ARM64 Metal bridge calls).
-- **x86-64 GDK title binaries** execute in-process via FEX with Apple Silicon Hardware TSO (`thread_set_x86_64_compat(1)`) and `MAP_JIT` code buffers.
-- **Existing CrossOver Rosetta setups are unaffected:** unless `MACBOX_WINE_ARM64=1` (or an `arm64` `WINE` binary) is selected, `./setup.sh`, `./macbox.sh`, `tools/macos/run.sh`, `tools/macos/test-wine.sh`, and `tools/macos/test-metal.sh` keep using CrossOver x86_64 Wine identically.
+- **x86-64 GDK title binaries** execute in-process via FEX (with Apple Silicon Hardware TSO and `MAP_JIT` code buffers) or via Apple's `CrossArchitecture.framework` (`libcrossarchitecture.dll`).
+- **Existing CrossOver Rosetta setups are unaffected:** unless `--arm64` / `MACBOX_WINE_ARM64=1` (or an `arm64` `WINE` binary) is selected, `./setup.sh`, `./macbox.sh`, `tools/macos/run.sh`, `tools/macos/test-wine.sh`, and `tools/macos/test-metal.sh` keep using CrossOver x86_64 Wine identically.
 
-| Component | Default (`docs/macos.md`) | Native ARM64 (`MACBOX_WINE_ARM64=1`) |
+| Component | Default (`docs/macos.md`) | Native ARM64 (`--arm64` / `MACBOX_WINE_ARM64=1`) |
 |---|---|---|
 | Wine host | CrossOver x86_64 Wine (Rosetta 2) | Upstream Wine 12.0-rc1+ (`arm64`, zero Rosetta) |
-| x86-64 translation | Rosetta 2 | FEX (`hadron-plus-perf`) with HW TSO + `MAP_JIT` |
+| x86-64 translation | Rosetta 2 | FEX (`hadron-plus-perf`) or Apple `CrossArchitecture.framework` (`libcrossarchitecture.dll`) |
 | `gdk-run.exe` | `x86_64-pc-windows-gnullvm` | `arm64ec-pc-windows-msvc` (auto-enabled; `MACBOX_ARM64EC=0` for x86_64) |
 | Metal bridge | `x86_64-unix/macbox_metal.so` | `aarch64-unix/macbox_metal.so` |
 | Metal Shader Converter | D3DMetal (`x86_64` only) | Standalone Apple MSC (`/usr/local/lib/libmetalirconverter.dylib`, `arm64`/universal) |
@@ -97,7 +97,7 @@ tools/macos/build-wine-arm64.sh
 What this script does automatically:
 1. Clones upstream Wine (`WINE_ARM64_REF`, default `wine-12.0-rc1`) into `target/wine-arm64-src` (via the space-free symlink `~/Library/Caches/macbox-macos-arm64/target`).
 2. Calls `tools/macos/build-fex-arm64.sh` if FEX is not built yet, which fetches pinned `FEX-darwin` (`0834800`) + clean upstream FEX (`e3b30dda` / `FEX-2611` + 5 submodules), applies the 5 `hadron/` macOS patches + 14 verified non-codegen `local/` patches + `tools/macos/patches-fex/0001-macos-arm64-perf-codebuffer-readfile-diskcache.patch` + `tools/macos/patches-fex/0002-fexcore-flush-avx-high-before-side-effects.patch`, and compiles `libarm64ecfex.dll`, `libarm64ecfex.so`, and `libwow64fex.so`.
-3. Applies the 6 Wine 12 patches in `tools/macos/patches-wine12/`, configures Wine with `--enable-archs=arm64ec,aarch64,i386 --with-mingw=clang`, builds, and installs into `target/wine-arm64`.
+3. Applies the Wine 12 patches in `tools/macos/patches-wine12/` (including the `CrossArchitecture.framework` ARM64EC patches), configures Wine with `--enable-archs=arm64ec,aarch64,i386 --with-mingw=clang`, builds, and installs into `target/wine-arm64`.
 4. Stages FEX's ARM64EC PE translator and Unix helpers into `target/wine-arm64/lib/wine/aarch64-{windows,unix}/`, embeds your provisioning profile into `wine.app`, and re-signs + verifies `wine.app`.
 
 Smoke-test the finished Wine binary:
@@ -142,12 +142,23 @@ MACBOX_WINE_ARM64=1 tools/macos/test-wine.sh -p gdk-loader --lib -- --test-threa
 # 3. Run the hardware Metal test suite (zero Rosetta):
 MACBOX_WINE_ARM64=1 tools/macos/test-metal.sh
 
-# 4. Run a GDK executable (auto-enables MACBOX_ARM64EC=1 when SDK + target are installed):
+# 4. Run a GDK executable via macbox.sh (auto-tuned preset + ARM64 Wine + ARM64EC):
+./macbox.sh --arm64 /path/to/your/title.exe
+
+# Or invoke tools/macos/run.sh directly:
 MACBOX_WINE_ARM64=1 tools/macos/run.sh run --execute /path/to/your/title.exe --console series-x
 
-# Optional: force x86-64 gdk-run.exe under FEX (keeping ARM64 Wine + ARM64 Metal bridge):
-MACBOX_WINE_ARM64=1 MACBOX_ARM64EC=0 tools/macos/run.sh run --execute /path/to/your/title.exe
+# Optional: force x86-64 gdk-run.exe under FEX/CrossArch (keeping ARM64 Wine + ARM64 Metal bridge):
+./macbox.sh --arm64 --no-arm64ec /path/to/your/title.exe
 ```
+
+### Using Apple `CrossArchitecture.framework` Instead of FEX
+
+On macOS 27+ hosts with Apple's `libcrossarchitecture.dll` configured as Wine's ARM64EC emulation module (`HKLM\Software\Microsoft\Wow64\arm64x`), MacBox supports `CrossArchitecture.framework` out of the box:
+- `gdk-gpu::watch::crossarch()` detects `libcrossarchitecture.dll` at runtime (`wine host      native arm64 (CrossArch)` in startup logs).
+- `MACBOX_NOP_CLWB` is automatically enabled under `CrossArchitecture.framework` (just like Rosetta 2, where `clwb` faults per write-back loop).
+- `wine-ntdll-arm64ec-reset-insimulation.patch` clears stale `InSimulation == 1` state when `ResetToConsistentState` returns under `libcrossarchitecture.dll`, preventing `NtContinue` from branching ARM64 directly to x86-64 code (zero overhead on FEX).
+- `wine-ntdll-arm64ec-crossarch-protect-lock.patch` runs `PAGE_READONLY`/`PAGE_READWRITE` `NtProtectVirtualMemory` syscalls outside `libcrossarchitecture.dll`'s global `NotifyMemoryProtect` spinlock, eliminating multi-threaded write-watch lock contention during streaming.
 
 ---
 
@@ -187,6 +198,8 @@ MACBOX_WINE_ARM64=1 MACBOX_ARM64EC=0 tools/macos/run.sh run --execute /path/to/y
   - `wine-msync.patch`: CrossOver's LGPL 2.1+ Mach-semaphore `inproc_sync` backend for `WINEMSYNC=1`.
   - `wine-ntdll-macos-arm64-tso-cpuregs.patch`: enables per-thread Apple Silicon Hardware TSO via `thread_set_x86_64_compat(1)` and populates dynamic ARM64 CPU ID registers + synthesized `CTR_EL0` so FEX detects LSE/LSE2/AFP/RPRES.
   - `wine-ntdll-macos-map-jit.patch`: backs `MEM_EXTENDED_PARAMETER_WINE_UNIX_JIT = 0x80000000` with `MAP_JIT`, eliminating software W^X `SIGBUS`/`SIGSEGV` + `mprotect` TLB shootdowns on FEX JIT buffers.
+  - `wine-ntdll-arm64ec-reset-insimulation.patch`: clears stale `InSimulation` after `ResetToConsistentState` for `libcrossarchitecture.dll` exceptions without affecting FEX.
+  - `wine-ntdll-arm64ec-crossarch-protect-lock.patch`: avoids holding `libcrossarchitecture.dll`'s global `NotifyMemoryProtect` spinlock across `PAGE_READONLY`/`PAGE_READWRITE` `NtProtectVirtualMemory` syscalls.
 - **Reproducible FEX build (`tools/macos/build-fex-arm64.sh` & `tools/macos/patches-fex/`):**
   - Applies only the 5 `hadron/` macOS patches + 14 verified non-codegen `FEX-darwin` `local/` patches (avoiding codegen/IR patches that corrupt `FEX_MULTIBLOCK=1`), plus `0001-macos-arm64-perf-codebuffer-readfile-diskcache.patch`:
     1. Raises `SharedCodeBuffer` from 16 MiB / 128 MiB to **512 MiB initial / 1024 MiB max** to prevent periodic `ClearCodeCache` rollover storms on large executables, and fixes `dc cvau` in `ExitFunctionLink` (`&Record->HostCode`) for >128 MiB indirect jump thunks.
