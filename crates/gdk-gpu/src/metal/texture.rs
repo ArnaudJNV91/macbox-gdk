@@ -624,8 +624,8 @@ pub(crate) fn evict_unused(frame: u64) {
         if !want_non_target && !want_target {
             return;
         }
-        let min_age: u64 = if unused_cap > 0 && pressure && ub > unused_high.saturating_mul(2) {
-            10
+        let min_age: u64 = if unused_cap > 0 && pressure && ub > unused_high {
+            5
         } else if unused_cap > 0 {
             30
         } else if pressure {
@@ -677,8 +677,8 @@ pub(crate) fn evict_unused(frame: u64) {
     };
     let over_hard = live_b + unused_b > hard_high || pressure;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
-    let min_age: u64 = if unused_cap > 0 && pressure && unused_b > unused_high.saturating_mul(2) {
-        10
+    let min_age: u64 = if unused_cap > 0 && pressure && unused_b > unused_high {
+        5
     } else if unused_cap > 0 {
         30
     } else if pressure {
@@ -690,7 +690,9 @@ pub(crate) fn evict_unused(frame: u64) {
     };
     // Pace LRU eviction into small batches so `BY_MEMORY`/`TEXTURES`/`GUARDS`
     // lock hold times stay sub-millisecond even during fast traversal.
-    let max_evict = if unused_b > (512 << 20) {
+    let max_evict = if unused_cap > 0 && pressure && unused_b > unused_high {
+        2048
+    } else if unused_b > (512 << 20) {
         1024
     } else if unused_b > (256 << 20) {
         512

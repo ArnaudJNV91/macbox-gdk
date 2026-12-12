@@ -6194,7 +6194,11 @@ ap_done_wait:
     u64 max_c = s0 > c0 ? s0 : c0;
     u64 bumped = 0;
     bumped += (u64)bump_shared_event(event, max_d + 1024);
-    bumped += (u64)order_release(queue_order_seq + 1024);
+    if (!all_drained || revoked) {
+        bumped += (u64)order_release(queue_order_seq + 1024);
+    } else {
+        bumped += (u64)bump_shared_event(queue_order_event, queue_order_seq + 1024);
+    }
     bumped += (u64)bump_shared_event(compute_order_event, compute_order_seq + 1024);
     bumped += (u64)bump_shared_event(compute_event, max_c + 1024);
     bumped += (u64)bump_shared_event(rt_event, rt0 + 1024);

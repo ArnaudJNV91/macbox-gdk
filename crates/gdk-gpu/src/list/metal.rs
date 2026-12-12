@@ -3965,7 +3965,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
             let tex = if is_tex_res {
-                crate::metal::texture::existing(b.first)
+                if after_uav || before_uav {
+                    crate::metal::texture::texture(b.first)
+                } else {
+                    crate::metal::texture::existing(b.first)
+                }
             } else {
                 None
             };
@@ -4336,9 +4340,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                         continue;
                     }
                     touched.push(tb.resource);
-                    let tex = crate::metal::texture::existing(tb.resource);
                     let before_uav = tb.access_before & ACCESS_UAV != 0;
                     let after_uav = tb.access_after & ACCESS_UAV != 0;
+                    let tex = if after_uav || before_uav {
+                        crate::metal::texture::texture(tb.resource)
+                    } else {
+                        crate::metal::texture::existing(tb.resource)
+                    };
                     if let Some(ref t) = tex
                         && format::has_depth(t.format)
                         && crate::snap::trace_shadow_on()
