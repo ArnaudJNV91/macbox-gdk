@@ -486,12 +486,14 @@ trap cleanup EXIT INT TERM
                 echo "=== T=${t}s $(date -Iseconds) pid=$GDK_PID ==="
                 footprint -p "$GDK_PID" 2>/dev/null | head -n 35 || true
             } >> "$OUT/footprint.log"
-            if [ "$sampled1" -eq 0 ] && [ "$t" -ge 50 ]; then
-                sampled1=1
-                sample "$GDK_PID" 3 -file "$OUT/sample-1.txt" >/dev/null 2>&1 || true
-            elif [ "$sampled2" -eq 0 ] && [ "$t" -ge 100 ]; then
-                sampled2=1
-                sample "$GDK_PID" 3 -file "$OUT/sample-2.txt" >/dev/null 2>&1 || true
+            if [ "${MACBOX_PROFILE_SAMPLE:-0}" = "1" ]; then
+                if [ "$sampled1" -eq 0 ] && [ "$t" -ge 50 ]; then
+                    sampled1=1
+                    sample "$GDK_PID" 3 -file "$OUT/sample-1.txt" >/dev/null 2>&1 || true
+                elif [ "$sampled2" -eq 0 ] && [ "$t" -ge 100 ]; then
+                    sampled2=1
+                    sample "$GDK_PID" 3 -file "$OUT/sample-2.txt" >/dev/null 2>&1 || true
+                fi
             fi
         fi
     done
