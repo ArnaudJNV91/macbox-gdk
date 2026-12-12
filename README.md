@@ -73,7 +73,7 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 | `MACBOX_GPU` | `metal`, `d3d12` | `metal` | GPU backend. **`metal`** is the native Apple Silicon backend (fastest & most complete); `d3d12` falls back to D3DMetal for A/B debugging. |
 | `MACBOX_WINDOW_MAX` | `WxH` (e.g. `1280x720`, `1920x1080`) | unset | Caps the presentation window size. `1280x720` is a strong balance of clarity and GPU cost. |
 | `MACBOX_METAL_RETINA` | `0`, `1` | `0` | `1` renders the present layer at 2× Retina scale (e.g. `2560x1440` for a `1280x720` window); **`0`** keeps 1× scale for lower presentation/memory cost. |
-| `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `0` | **`1`** omits speculative `ShaderWrite` usage on pure render targets so Apple Silicon enables lossless GPU render-target bandwidth compression. Recommended. |
+| `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `0` | Opt-in. **`1`** omits speculative `ShaderWrite` usage on pure render targets for lossless render-target compression. It has caused broken rendering (#120), so leave it at `0` unless you are testing it. |
 | `MACBOX_METAL_MAX_TEX_DIM` | `0`, `256`, `512`, `1024` | `512` | Caps maximum dimension of streamed compressed mipmapped textures (`0` = uncapped). Use **`256`** on 16–24 GiB Macs to save ~1–2 GiB VRAM and reduce memory pressure; `512`–`1024` on 32 GiB+ Macs. |
 | `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Replaces console FSR/FidelityFX upscaling with native Apple MetalFX (`temporal` = `MTLFXTemporalScaler`, best quality/speed; `spatial` = fallback if temporal shimmers; `0` = disabled). |
 | `MACBOX_METALFX_FG` | `0`, `1` | `0` | Optional MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). Can double displayed FPS, but consumes extra GPU time and adds input latency — if your GPU is already at 95–100%, `0` often feels smoother. |
@@ -123,28 +123,28 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 
 ```bash
 # 16 GiB Apple Silicon Mac (lowest RAM footprint; run.sh also auto-applies these on <=16 GiB Macs)
-MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_GPU=metal MACBOX_METAL_RETINA=0 \
 MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=128 MACBOX_METALFX_FG=0 \
   tools/macos/run.sh run --execute --console series-s /path/to/title.exe
 
 # 19–36 GiB Apple Silicon Mac (best balance of stability, RAM, and FPS)
-MACBOX_GPU=metal MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_GPU=metal MACBOX_METAL_RETINA=0 \
 MACBOX_WINDOW_MAX=1280x720 MACBOX_METAL_MAX_TEX_DIM=256 \
   tools/macos/run.sh run --execute --console series-s /path/to/title.exe
 
 # 37–48 GiB Apple Silicon Mac (higher visual fidelity without Series X's larger working set)
-MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 MACBOX_METALFX_FG=1 \
+MACBOX_GPU=metal MACBOX_METALFX_FG=1 \
 MACBOX_WINDOW_MAX=1600x900 MACBOX_METAL_MAX_TEX_DIM=0 \
   tools/macos/run.sh run --execute --console series-s /path/to/title.exe
 
 # More than 48 GiB Apple Silicon Mac (Series X quality profile)
-MACBOX_GPU=metal MACBOX_METAL_RT_COMPRESS=1 \
+MACBOX_GPU=metal \
 MACBOX_WINDOW_MAX=1920x1080 MACBOX_METAL_MAX_TEX_DIM=1024 \
   tools/macos/run.sh run --execute --console series-x /path/to/title.exe
 
 # Profiling a slow scene (prints GPU pass timings + CPU/memory breakdown)
 MACBOX_GPU=metal MACBOX_LOG=info MACBOX_METAL_STATS=2 \
-MACBOX_METAL_RETINA=0 MACBOX_METAL_RT_COMPRESS=1 MACBOX_WINDOW_MAX=1280x720 \
+MACBOX_METAL_RETINA=0 MACBOX_WINDOW_MAX=1280x720 \
   tools/macos/run.sh run --execute /path/to/title.exe
 ```
 
@@ -249,7 +249,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `MACBOX_METAL_MAX_TEX_DIM` | `0`, `128`, `256`, `512`, `1024` | preset | Cap max dimension of streamed compressed mipmapped textures (`0` = uncapped). |
-| `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `1` (preset) | Omit speculative `ShaderWrite` on pure render targets for lossless TBDR compression. |
+| `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `0` | Opt-in: omit speculative `ShaderWrite` on pure render targets for lossless TBDR compression. Can break rendering (#120). |
 | `MACBOX_METAL_WRITABLE_TEX_HEAPS` | `0`, `1` | `0` | `1` allocates render targets and shader-written textures from the shared texture heaps again. By default each gets an allocation of its own: a heap gives a freed texture's range to the next texture, and a write still bound to the freed one then overwrites the new texture. |
 | `MACBOX_METAL_LAZY_CPU_WRAPS` | `0`, `1` | `0` | `1` defers Metal wiring of CPU-only XMem commits until GPU access (can add traversal stutters). |
 | `MACBOX_METAL_AMORTIZE_VIEW_PRUNE` | `0`, `1` | `1` | Space out placed-texture descriptor cache sweeps to reduce `sync_ms`. |
