@@ -624,7 +624,9 @@ pub(crate) fn evict_unused(frame: u64) {
         if !want_non_target && !want_target {
             return;
         }
-        let min_age: u64 = if unused_cap > 0 {
+        let min_age: u64 = if unused_cap > 0 && pressure && ub > unused_high.saturating_mul(2) {
+            10
+        } else if unused_cap > 0 {
             30
         } else if pressure {
             60
@@ -636,13 +638,13 @@ pub(crate) fn evict_unused(frame: u64) {
         let min_gpu_written_age: u64 = if pressure { 300 } else { 600 };
         let target_heavy = tb > target_high.saturating_add(512 << 20);
         let min_target_age: u64 = if (low_mem || target_heavy) && pressure {
-            120
+            60
         } else if pressure || target_evict_always {
             300
         } else {
             600
         };
-        let overwrite_age: u64 = if target_heavy && pressure { 120 } else { 240 };
+        let overwrite_age: u64 = if (low_mem || target_heavy) && pressure { 60 } else { 240 };
         let mut cands: Vec<(u64, (MemoryKey, u64), usize, u64)> = Vec::new();
         // Each target seen, and its key.
         let mut target_all: Vec<TargetSeen> = Vec::new();
@@ -675,7 +677,9 @@ pub(crate) fn evict_unused(frame: u64) {
     };
     let over_hard = live_b + unused_b > hard_high || pressure;
     let unused_floor = if over_hard { 0 } else { (unused_low / 2).min(64 << 20) };
-    let min_age: u64 = if unused_cap > 0 {
+    let min_age: u64 = if unused_cap > 0 && pressure && unused_b > unused_high.saturating_mul(2) {
+        10
+    } else if unused_cap > 0 {
         30
     } else if pressure {
         60
@@ -780,8 +784,9 @@ pub(crate) fn evict_unused(frame: u64) {
         let mut evicted = Vec::new();
         let mut by_remove: Vec<(usize, (MemoryKey, u64))> = Vec::new();
         let mut to_evict = Vec::new();
+        let max_target_evict = if pressure { 64 } else { 32 };
         for (k, seen) in target_cands {
-            if to_evict.len() >= 32 || (!pressure && target_floor > 0 && rem_target <= target_floor) {
+            if to_evict.len() >= max_target_evict || (!pressure && target_floor > 0 && rem_target <= target_floor) {
                 break;
             }
             rem_target = rem_target.saturating_sub(seen.est_bytes);
@@ -838,7 +843,11 @@ pub(crate) fn evict_unused(frame: u64) {
 
 /// Diagnostic breakdown of `TEXTURES` (called only when `MACBOX_METAL_STATS` is set).
 pub(crate) fn debug_stats() -> String {
+    let cur_frame = crate::frame::current();
     let (mut t_cnt, mut t_b) = (0u64, 0u64);
+    let (mut t_unref_cnt, mut t_unref_b) = (0u64, 0u64);
+    let (mut t_cold_cnt, mut t_cold_b) = (0u64, 0u64);
+    let (mut t_never_w_cnt, mut t_never_w_b) = (0u64, 0u64);
     let (mut l_cnt, mut l_b) = (0u64, 0u64);
     let (mut u_cnt, mut u_b) = (0u64, 0u64);
     let (mut z_cnt, mut z_b) = (0u64, 0u64);
@@ -854,6 +863,21 @@ pub(crate) fn debug_stats() -> String {
             if t.target {
                 t_cnt += 1;
                 t_b += t.est_bytes;
+                if t.live_slots.load(Ordering::Relaxed) == 0 {
+                    t_unref_cnt += 1;
+                    t_unref_b += t.est_bytes;
+                }
+                let wr = t.written.load(Ordering::Relaxed);
+                let lu = t.last_used.load(Ordering::Relaxed);
+                let eff = if wr == u64::MAX { lu } else { lu.max(wr) };
+                if cur_frame.saturating_sub(eff) >= 60 {
+                    t_cold_cnt += 1;
+                    t_cold_b += t.est_bytes;
+                }
+                if wr == u64::MAX {
+                    t_never_w_cnt += 1;
+                    t_never_w_b += t.est_bytes;
+                }
                 continue;
             }
             if t.base_mip > 0 {
@@ -929,8 +953,8 @@ pub(crate) fn debug_stats() -> String {
     uniq_b += (cur_e - cur_s) as u64;
     let remade = REMADE.lock().unwrap_or_else(|e| e.into_inner()).len();
     format!(
-        "tex_target={t_cnt}({}M) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M trimmed={trimmed_cnt}({}M)) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
-        t_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, trimmed_saved_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
+        "tex_target={t_cnt}({}M unref={t_unref_cnt}({}M) cold60={t_cold_cnt}({}M) never_w={t_never_w_cnt}({}M)) tex_live={l_cnt}({}M uniq={}M up={}M h0={}M unmap={}M zsub={}M(unwrapped={}M) trim_save={}M trimmed={trimmed_cnt}({}M)) tex_unused={u_cnt}({}M) tex_untried={un_cnt}({}M) tex_zero={z_cnt}({}M) tex_minmip={mm_cnt}({}M->{}M) remade={remade}",
+        t_b >> 20, t_unref_b >> 20, t_cold_b >> 20, t_never_w_b >> 20, l_b >> 20, uniq_b >> 20, uploaded_b >> 20, h0_b >> 20, unmap_b >> 20, zero_sub_b >> 20, unwrapped_z_b >> 20, trim_save_b >> 20, trimmed_saved_b >> 20, u_b >> 20, un_b >> 20, z_b >> 20, mm_full >> 20, mm_need >> 20
     )
 }
 /// Compact entry in [`VIEWED`] carrying a cached copy of `tracked_bit` so
@@ -2352,10 +2376,87 @@ fn pixel(desc: &ResourceDesc) -> u64 {
     format::pixel(host)
 }
 
+/// Whether read-only SRVs of unwritten render/depth/UAV targets defer
+/// `MTLTexture` allocation until a writer (`OMSetRenderTargets`, `Clear*`,
+/// `CopyTextureRegion`, or UAV bind) first touches the target
+/// (`MACBOX_LAZY_TARGETS=0` disables; default on).
+pub(crate) fn lazy_targets_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("MACBOX_LAZY_TARGETS").is_ok_and(|v| v.trim() == "0"))
+}
+
+static TARGET_MADE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn target_made_epoch() -> u64 {
+    TARGET_MADE_EPOCH.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn is_target_desc(desc: &ResourceDesc) -> bool {
+    desc.flags & (RENDER_TARGET | DEPTH_FLAG | UNORDERED) != 0
+}
+
+/// Returns true if any live render/depth/UAV target texture is currently
+/// allocated at console `memory`.
+pub(crate) fn has_target_at(memory: usize) -> bool {
+    let keys: Vec<(MemoryKey, u64)> = {
+        let by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(bm) = by.as_ref() else { return false };
+        match bm.get(&memory) {
+            Some(v) if !v.is_empty() => v.clone(),
+            _ => return false,
+        }
+    };
+    let shard = texture_shard(memory);
+    let map = shard.read().unwrap_or_else(|e| e.into_inner());
+    let Some(m) = map.as_ref() else { return false };
+    keys.iter().any(|k| m.get(k).is_some_and(|t| t.target))
+}
+
 /// The Metal texture for title texture `resource`, made on first use.
 pub(crate) fn texture(resource: This) -> Option<Arc<MetalTexture>> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
     texture_of(memory as usize, &desc, 0)
+}
+
+/// Returns the already-allocated Metal texture for `resource`, if one exists,
+/// without eagerly allocating a new `MTLTexture`.
+pub(crate) fn existing(resource: This) -> Option<Arc<MetalTexture>> {
+    let (memory, desc) = crate::resource::texture_memory(resource)?;
+    existing_of(memory as usize, &desc)
+}
+
+/// Read-only lookup counterpart to [`texture_for_srv`]: returns an already-
+/// allocated Metal texture matching `resource` (and `dxgi` when view-incompatible),
+/// without allocating a new `MTLTexture`.
+pub(crate) fn existing_for_srv(resource: This, dxgi: u32) -> Option<Arc<MetalTexture>> {
+    let (memory, mut desc) = crate::resource::texture_memory(resource)?;
+    let wanted = format::pixel(crate::resource::pc_format(dxgi));
+    if dxgi != 0 && wanted != mtl::INVALID {
+        let base_raw = pixel(&desc);
+        let base_fmt = if base_raw == mtl::RGB9E5_FLOAT && desc.sample_count.max(1) == 1 {
+            mtl::R32_UINT
+        } else {
+            base_raw
+        };
+        if !format::view_compatible(base_fmt, wanted) {
+            desc.format = dxgi;
+            return existing_of(memory as usize, &desc);
+        }
+    }
+    existing_of(memory as usize, &desc)
+}
+
+fn existing_of(memory: usize, desc: &ResourceDesc) -> Option<Arc<MetalTexture>> {
+    let class = match pixel(desc) {
+        f if format::compressed(f) => format::view_class(f),
+        _ => 0,
+    };
+    let key = (crate::resource::memory_key(memory as u64, desc)?, class);
+    let shard = texture_shard(memory);
+    let map = shard.read().unwrap_or_else(|e| e.into_inner());
+    map.as_ref().and_then(|m| m.get(&key)).cloned()
 }
 
 /// The Metal texture of title texture `resource` read in DXGI format
@@ -2519,8 +2620,8 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
             return Some(t.clone());
         }
     }
-    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::default);
+    let mut guard = shard.write().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::default);
     let mut more = 0;
     let mut eff_min_mip = min_mip;
     if let Some(t) = map.get(&key) {
@@ -2578,6 +2679,12 @@ fn texture_of(memory: usize, desc: &ResourceDesc, min_mip: u32) -> Option<Arc<Me
     } else {
         let mut by = BY_MEMORY.lock().unwrap_or_else(|e| e.into_inner());
         by.get_or_insert_with(HashMap::default).entry(memory).or_default().push(key);
+    }
+    let wake_target = t.target;
+    drop(guard);
+    if wake_target {
+        TARGET_MADE_EPOCH.fetch_add(1, Ordering::Release);
+        crate::descriptor::metal::wake_lazy_target(memory);
     }
     Some(t)
 }

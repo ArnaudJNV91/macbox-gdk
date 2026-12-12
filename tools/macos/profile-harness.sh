@@ -439,7 +439,12 @@ cleanup() {
     fi
     if [ -n "$RUN_PID" ] && kill -0 "$RUN_PID" 2>/dev/null; then
         kill -TERM "$RUN_PID" 2>/dev/null || true
-        sleep 1
+        # Give macbox_metal teardown time to drain and end residency cleanly so
+        # AGXDeviceUserClient is not left wedged in ?E by a premature SIGKILL.
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            kill -0 "$RUN_PID" 2>/dev/null || break
+            sleep 1
+        done
         if kill -0 "$RUN_PID" 2>/dev/null; then
             # A hung launcher must not leak into the next sequential profile.
             kill -KILL "$RUN_PID" 2>/dev/null || true

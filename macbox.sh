@@ -239,7 +239,7 @@ apply_preset() {
             preset_val ENV_TIGHT_HEAPS MACBOX_TIGHT_HEAPS "1"
             preset_val ENV_TEX_UNUSED_MB MACBOX_TEXTURE_UNUSED_MB "32"
             preset_val ENV_SPLIT_WRAPS_MB MACBOX_SPLIT_WRAPS_MB "32"
-            preset_val ENV_METAL_BUDGET MACBOX_METAL_BUDGET_GB "7"
+            preset_val ENV_METAL_BUDGET MACBOX_METAL_BUDGET_GB "2"
             preset_val ENV_PHYS_CHUNK_MB MACBOX_METAL_PHYS_CHUNK_MB "16"
             preset_val ENV_DSTORAGE_WORKERS MACBOX_DSTORAGE_WORKERS "3"
             preset_val ENV_PIPELINE_WORKERS MACBOX_PIPELINE_WORKERS "3"

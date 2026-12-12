@@ -214,6 +214,9 @@ struct SlotMeta {
     buf_handle: u64,
     null_view: u64,
     missed_va: u64,
+    /// Console memory address of an unwritten render/depth/UAV target whose
+    /// SRV deferred `MTLTexture` allocation until a writer creates it.
+    lazy_target_mem: usize,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     texback: Option<usize>,
@@ -1925,6 +1928,7 @@ impl MetalHeap {
         let had_tex = (self.tex_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0;
         let mut old_tex = None;
         let mut old_depth = None;
+        let target_epoch_before = crate::metal::texture::target_made_epoch();
         let mut meta = SlotMeta::default();
         let entry = match view.as_deref() {
             Some(v) => entry(v, self.sampler, &mut meta),
@@ -1951,6 +1955,7 @@ impl MetalHeap {
         let cached = if has_view
             && (kind == 0 || (kind == super::inline::PLACED && !self.sampler))
             && meta.missed_va == 0
+            && meta.lazy_target_mem == 0
             && new_texback.is_none()
             && (meta.cache_owner.is_some() || meta.cache_sampler || wrap_id != 0)
         {
@@ -2060,6 +2065,20 @@ impl MetalHeap {
                 note_missed_slot(page, heap_addr, index);
                 crate::metal::memory::wrap_epoch() != epoch_before
                     && crate::metal::memory::translate(meta.missed_va, 1).is_some()
+            };
+            if retry_now {
+                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
+                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+            } else {
+                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
+            }
+        } else if meta.lazy_target_mem != 0 {
+            let heap_addr = self as *const MetalHeap as usize;
+            let retry_now = {
+                note_lazy_target_slot(meta.lazy_target_mem, heap_addr, index);
+                crate::metal::texture::target_made_epoch() != target_epoch_before
+                    && crate::metal::texture::has_target_at(meta.lazy_target_mem)
             };
             if retry_now {
                 self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
@@ -2793,6 +2812,83 @@ fn forget_missed_heap(heap: usize) {
     }
 }
 
+/// Descriptor slots holding a read-only SRV of a render/depth/UAV target that
+/// has not yet been allocated on Metal, keyed by console memory address.
+/// Woken by [`wake_lazy_target`] the instant a writer allocates that target.
+static LAZY_TARGET_WAITS: Mutex<Option<HashMap<usize, Vec<(usize, u32)>>>> = Mutex::new(None);
+static LAZY_TARGET_WAITS_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn note_lazy_target_slot(mem: usize, heap: usize, slot: u32) {
+    if mem == 0 {
+        return;
+    }
+    let mut guard = LAZY_TARGET_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(HashMap::default);
+    let list = map.entry(mem).or_default();
+    if !list.contains(&(heap, slot)) {
+        list.push((heap, slot));
+        LAZY_TARGET_WAITS_COUNT.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Wakes every descriptor slot that deferred an SRV of the render/depth/UAV
+/// target at console `mem`, forcing it to re-sync to the newly allocated texture.
+pub(crate) fn wake_lazy_target(mem: usize) {
+    if mem == 0 || LAZY_TARGET_WAITS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let woken = {
+        let mut guard = LAZY_TARGET_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else { return };
+        match map.remove(&mem) {
+            Some(list) => {
+                LAZY_TARGET_WAITS_COUNT.fetch_sub(list.len(), Ordering::Release);
+                list
+            }
+            None => return,
+        }
+    };
+    if woken.is_empty() {
+        return;
+    }
+    let heaps: HashMap<usize, Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter().flatten().filter_map(|(&addr, w)| Some((addr, w.upgrade()?))).collect()
+    };
+    let mut by_heap: HashMap<usize, Vec<u32>> = HashMap::default();
+    for (heap, slot) in woken {
+        by_heap.entry(heap).or_default().push(slot);
+    }
+    for (heap, slots) in by_heap {
+        let Some(h) = heaps.get(&heap) else { continue };
+        for &slot in &slots {
+            if (slot as usize) < h.keys.len() {
+                h.keys[slot as usize].store(FORGOTTEN_KEY, Ordering::Release);
+            }
+        }
+        h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(&slots);
+        h.forgotten_epoch.store(u64::MAX, Ordering::Release);
+    }
+}
+
+fn forget_lazy_target_heap(heap: usize) {
+    if LAZY_TARGET_WAITS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let mut guard = LAZY_TARGET_WAITS.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else { return };
+    let mut removed = 0usize;
+    map.retain(|_, list| {
+        let before = list.len();
+        list.retain(|&(h, _)| h != heap);
+        removed += before - list.len();
+        !list.is_empty()
+    });
+    if removed > 0 {
+        LAZY_TARGET_WAITS_COUNT.fetch_sub(removed, Ordering::Release);
+    }
+}
+
 /// Tracks dim-11 hardware RT acceleration structure SRV slots across live
 /// descriptor heaps so TLAS header rebuilds refresh bound slots in place
 /// without waiting for the title to recreate the SRV.
@@ -2886,6 +2982,7 @@ impl Drop for MetalHeap {
         let self_addr = self as *const MetalHeap as usize;
         forget_rtas_heap(self_addr);
         forget_missed_heap(self_addr);
+    forget_lazy_target_heap(self_addr);
         forget_late(self_addr);
         for stripe in self.slot_locks.iter() {
             let textures = std::mem::take(&mut *stripe.lock().unwrap_or_else(|e| e.into_inner()));
@@ -3224,6 +3321,22 @@ fn texture_entry(resource: This, desc: Option<&[u32; 10]>, unordered: bool, meta
         }
     };
     let dxgi = desc.map_or(0, |d| d[0]);
+    // Defer `MTLTexture` allocation for read-only SRVs of unwritten render/depth/UAV
+    // targets (`MACBOX_LAZY_TARGETS=1`, default on). Until a writer actually creates
+    // the target, its contents are empty/zero, so binding a dimension-matched null
+    // stand-in avoids allocating ~1-2+ GiB of unused targets up front; `wake_lazy_target`
+    // re-syncs these slots the instant a writer allocates the target.
+    if !unordered
+        && crate::metal::texture::lazy_targets_enabled()
+        && let Some((mem, rd)) = crate::resource::texture_memory(resource)
+        && crate::metal::texture::is_target_desc(&rd)
+        && crate::metal::texture::existing_for_srv(resource, dxgi).is_none()
+    {
+        let fallback = null_view(desc, false);
+        meta.lazy_target_mem = mem as usize;
+        meta.null_view = fallback.view;
+        return Some(fallback);
+    }
     let t = if dxgi != 0 || srv_min_mip > 0 {
         crate::metal::texture::texture_for_srv(resource, dxgi, srv_min_mip)?
     } else {

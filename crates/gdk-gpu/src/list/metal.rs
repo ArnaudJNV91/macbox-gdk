@@ -1203,7 +1203,7 @@ impl Recording {
         if self.pending_clears.is_empty() {
             return;
         }
-        let handle = crate::metal::texture::texture(resource).map(|t| t.handle);
+        let handle = crate::metal::texture::existing(resource).map(|t| t.handle);
         let matches = |c: &PendingClear| c.resource == resource || handle.is_some_and(|h| c.tex.handle == h);
         if !self.pending_clears.iter().any(&matches) {
             return;
@@ -1253,10 +1253,10 @@ impl Recording {
                 .colors
                 .iter()
                 .flatten()
-                .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == handle))
+                .any(|c| crate::metal::texture::existing(c.resource).is_some_and(|t| t.handle == handle))
                 || self
                     .depth
-                    .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
+                    .is_some_and(|d| crate::metal::texture::existing(d.resource).is_some_and(|t| t.handle == handle)))
     }
 
     fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64, u64)>)]) {
@@ -3916,10 +3916,10 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     all_buffers = false;
                 } else {
                     touched.push(b.first);
-                    let is_tex = crate::metal::texture::texture(b.first).is_some()
-                        && crate::resource::buffer_bytes(b.first).is_none();
-                    let is_buf = crate::resource::buffer_bytes(b.first).is_some()
-                        && crate::metal::texture::texture(b.first).is_none();
+                    let has_tex = crate::resource::texture_memory(b.first).is_some();
+                    let has_buf = crate::resource::buffer_bytes(b.first).is_some();
+                    let is_tex = has_tex && !has_buf;
+                    let is_buf = has_buf && !has_tex;
                     if !is_tex {
                         all_textures = false;
                     }
@@ -3954,16 +3954,21 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 continue;
             }
             touched.push(b.first);
-            let tex = crate::metal::texture::texture(b.first);
+            let is_tex_res = crate::resource::texture_memory(b.first).is_some();
             let is_buf_res = crate::resource::buffer_bytes(b.first).is_some();
-            if tex.is_none() || is_buf_res {
+            if !is_tex_res || is_buf_res {
                 all_textures = false;
             }
-            if !is_buf_res || tex.is_some() {
+            if !is_buf_res || is_tex_res {
                 all_buffers = false;
             }
             let before_uav = before & UAV != 0;
             let after_uav = after & UAV != 0;
+            let tex = if is_tex_res {
+                crate::metal::texture::existing(b.first)
+            } else {
+                None
+            };
             if let Some(ref t) = tex
                 && format::has_depth(t.format)
                 && crate::snap::trace_shadow_on()
@@ -4017,15 +4022,15 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     if direct {
                         return true;
                     }
-                    let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
+                    let Some(th) = crate::metal::texture::existing(res).map(|t| t.handle) else {
                         return false;
                     };
                     r.colors
                         .iter()
                         .flatten()
-                        .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
+                        .any(|c| crate::metal::texture::existing(c.resource).is_some_and(|t| t.handle == th))
                         || r.depth.is_some_and(|d| {
-                            crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
+                            crate::metal::texture::existing(d.resource).is_some_and(|t| t.handle == th)
                         })
                 });
             for &res in &touched {
@@ -4076,7 +4081,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                     true
                 };
                 for &res in &touched {
-                    if let Some(t) = crate::metal::texture::texture(res) {
+                    if let Some(t) = crate::metal::texture::existing(res) {
                         if !push_handle(t.handle, None) {
                             ok = false;
                             break;
@@ -4331,7 +4336,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                         continue;
                     }
                     touched.push(tb.resource);
-                    let tex = crate::metal::texture::texture(tb.resource);
+                    let tex = crate::metal::texture::existing(tb.resource);
                     let before_uav = tb.access_before & ACCESS_UAV != 0;
                     let after_uav = tb.access_after & ACCESS_UAV != 0;
                     if let Some(ref t) = tex
@@ -4418,15 +4423,15 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     if direct {
                         return true;
                     }
-                    let Some(th) = crate::metal::texture::texture(res).map(|t| t.handle) else {
+                    let Some(th) = crate::metal::texture::existing(res).map(|t| t.handle) else {
                         return false;
                     };
                     r.colors
                         .iter()
                         .flatten()
-                        .any(|c| crate::metal::texture::texture(c.resource).is_some_and(|t| t.handle == th))
+                        .any(|c| crate::metal::texture::existing(c.resource).is_some_and(|t| t.handle == th))
                         || r.depth.is_some_and(|d| {
-                            crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == th)
+                            crate::metal::texture::existing(d.resource).is_some_and(|t| t.handle == th)
                         })
                 });
             for &res in &touched {
@@ -4477,7 +4482,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     true
                 };
                 for &res in &touched {
-                    if let Some(t) = crate::metal::texture::texture(res) {
+                    if let Some(t) = crate::metal::texture::existing(res) {
                         if !push_handle(t.handle, None) {
                             ok = false;
                             break;
