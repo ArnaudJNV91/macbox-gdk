@@ -255,7 +255,7 @@ impl Shader {
             let form = builder::group_size(&container).map(|group| {
                 let options = gdk_shader::emit::Options {
                     thread_counts: true,
-                    ..crate::shader_cache::runtime_options()
+                    ..crate::runtime_options()
                 };
                 let shader = Shader::own("compute", &container, options);
                 builder::ThreadForm {
@@ -362,7 +362,7 @@ impl Shader {
                         use gdk_shader::emit::{METAL_MESH_OUTPUT_BYTES, mesh_outputs};
                         if let Some(o) = mesh_outputs(&t.host.dxil)
                             .filter(|o| o.bytes() > METAL_MESH_OUTPUT_BYTES)
-                            .filter(|_| crate::shader_cache::under_wine())
+                            .filter(|_| crate::under_wine())
                         {
                             if link_mesh_outputs() {
                                 tracing::debug!(
@@ -505,7 +505,7 @@ fn translate(
 ) -> (Result<Translated, String>, bool) {
     let (host, cached) = match options {
         Some(options) => crate::shader_cache::host_shader_with(container, options),
-        None => crate::shader_cache::host_shader(container),
+        None => crate::shader_cache::host_shader_with(container, crate::runtime_options()),
     };
     (host.and_then(|host| with_resources(container, host)), cached)
 }
@@ -557,7 +557,7 @@ fn link_mesh_outputs() -> bool {
         merge_mesh_rows() != 0
             || match std::env::var_os("MACBOX_LINK_MESH_OUTPUTS") {
                 Some(v) => crate::switch::value_is_on(Some(&v)),
-                None => crate::shader_cache::under_wine(),
+                None => crate::under_wine(),
             }
     })
 }
@@ -588,7 +588,7 @@ pub(crate) fn merge_mesh_rows() -> u8 {
         // in dense geometry scenes, as at level 6). `=7` adds a pixel-shader clip
         // for a pair still over the limit (none now), `=6` is the order
         // alone, `=3` the reorder before the measured rule, `=0` off.
-        let default = if crate::shader_cache::under_wine() { 8 } else { 0 };
+        let default = if crate::under_wine() { 8 } else { 0 };
         std::env::var("MACBOX_MERGE_MESH_ROWS").ok().and_then(|v| v.parse().ok()).filter(|m| *m <= 8).unwrap_or(default)
     })
 }
@@ -619,7 +619,7 @@ pub(crate) fn refuse_over_limit_mesh() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| match std::env::var_os("MACBOX_MESH_OVER_LIMIT") {
         Some(v) => !crate::switch::value_is_on(Some(&v)),
-        None => crate::shader_cache::under_wine(),
+        None => crate::under_wine(),
     })
 }
 
@@ -673,7 +673,7 @@ pub(crate) fn translate_linked(
             .as_ref()
             .map(|pair| (pair.mesh.clone(), pair.pixel.clone()));
     }
-    let options = crate::shader_cache::runtime_options();
+    let options = crate::runtime_options();
     let (translated, from_cache) = crate::shader_cache::host_linked(
         &ms.full_hash,
         ps.map(|p| &p.full_hash),
