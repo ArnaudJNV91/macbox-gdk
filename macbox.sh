@@ -29,6 +29,9 @@ Presets (--preset <name>, auto-selected from Mac RAM if omitted; explicit flags 
 Console & Backend:
   --console <series-s|series-x>   Emulated console profile (default: series-x, or preset)
   --gpu <metal|d3d12>             GPU backend (default: metal)
+  --arm64 | --no-arm64            Use native ARM64 Wine 12 + ARM64EC instead of Rosetta CrossOver Wine
+                                  (MACBOX_WINE_ARM64; see docs/macos-arm64.md)
+  --arm64ec | --no-arm64ec        Toggle native ARM64EC gdk-run.exe under ARM64 Wine (MACBOX_ARM64EC)
   --no-execute                    Pass to gdk-run without --execute
 
 Display & Upscaling:
@@ -162,6 +165,8 @@ EXECUTE=1
 DRY_RUN=0
 
 ENV_GPU=""
+ENV_WINE_ARM64=""
+ENV_ARM64EC=""
 ENV_WINDOW=""
 ENV_FULLSCREEN=""
 ENV_RETINA=""
@@ -371,6 +376,14 @@ while [ $# -gt 0 ]; do
             require_val "$@"; ENV_GPU="$2"; shift 2 ;;
         --gpu=*)
             ENV_GPU="${1#*=}"; shift ;;
+        --arm64)
+            ENV_WINE_ARM64="1"; shift ;;
+        --no-arm64)
+            ENV_WINE_ARM64="0"; shift ;;
+        --arm64ec)
+            ENV_ARM64EC="1"; shift ;;
+        --no-arm64ec)
+            ENV_ARM64EC="0"; shift ;;
         --execute)
             EXECUTE=1; shift ;;
         --no-execute)
@@ -550,6 +563,8 @@ if [ "$DRY_RUN" -eq 1 ]; then
 fi
 
 export_if_set MACBOX_GPU "$ENV_GPU"
+export_if_set MACBOX_WINE_ARM64 "$ENV_WINE_ARM64"
+export_if_set MACBOX_ARM64EC "$ENV_ARM64EC"
 export_if_set MACBOX_WINDOW_MAX "$ENV_WINDOW"
 export_if_set MACBOX_FULLSCREEN "$ENV_FULLSCREEN"
 export_if_set MACBOX_METAL_RETINA "$ENV_RETINA"

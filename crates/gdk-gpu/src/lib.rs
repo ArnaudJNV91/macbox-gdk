@@ -389,8 +389,8 @@ pub use physical_runs::gpu_mode as physical_gpu_mode;
 pub use memory_kinds::{on as memory_kinds, region as memory_kind_region};
 #[cfg(windows)]
 pub use watch::{
-    Writing as KernelWrite, fault_tracking, native_arm64_wine, rosetta, stores_need_patching,
-    title_memory_aliased, title_memory_aliased_many, title_memory_remapped,
+    Writing as KernelWrite, crossarch, fault_tracking, native_arm64_wine, rosetta,
+    stores_need_patching, title_memory_aliased, title_memory_aliased_many, title_memory_remapped,
     title_memory_written_pages, wine_darwin, writing as kernel_will_write,
 };
 
