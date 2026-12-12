@@ -827,7 +827,7 @@ impl MetalHeap {
         let idx_u = index as usize;
         let bit = 1u64 << (idx_u & 63);
         let new_shadow = tv.as_ref().and_then(|t| t.shadow.as_ref().map(|_| Arc::clone(t)));
-        let new_range = tv.as_ref().map(|t| (t.va, t.len));
+        let new_range = tv.as_ref().map(|t| (t.va, t.len, t.view_handle, t.buf_handle));
         let old = if let Some(tv) = tv {
             self.typed_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
             self.typed_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, tv)
@@ -855,13 +855,13 @@ impl MetalHeap {
                 live_shadow_sub(&s);
             }
         }
-        let old_range = old.as_ref().map(|t| (t.va, t.len));
+        let old_range = old.as_ref().map(|t| (t.va, t.len, t.view_handle, t.buf_handle));
         if new_range != old_range {
-            if let Some((va, len)) = new_range {
-                live_typed_range_add(va, len);
+            if let Some((va, len, vh, sbh)) = new_range {
+                live_typed_range_add(va, len, vh, sbh);
             }
-            if let Some((va, len)) = old_range {
-                live_typed_range_sub(va, len);
+            if let Some((va, len, vh, sbh)) = old_range {
+                live_typed_range_sub(va, len, vh, sbh);
             }
         }
         drop(old);
@@ -914,7 +914,7 @@ impl MetalHeap {
             if tv.shadow.is_some() && LIVE_SHADOW_COUNT.load(Ordering::Relaxed) > 0 {
                 live_shadow_sub(tv);
             }
-            live_typed_range_sub(tv.va, tv.len);
+            live_typed_range_sub(tv.va, tv.len, tv.view_handle, tv.buf_handle);
         }
         old
     }
@@ -2900,7 +2900,7 @@ impl Drop for MetalHeap {
                 if tv.shadow.is_some() {
                     live_shadow_sub(&tv);
                 }
-                live_typed_range_sub(tv.va, tv.len);
+                live_typed_range_sub(tv.va, tv.len, tv.view_handle, tv.buf_handle);
             }
         }
         {
@@ -3455,9 +3455,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
-            if typed.is_none() {
-                meta.buf_handle = p.handle;
-            }
+            meta.buf_handle = p.handle;
             if typed.is_none() && (p.left as u64) < size {
                 // Cut short: re-mirror this slot when the rest arrives.
                 meta.missed_va = cut_waits_on(at + offset, size);
@@ -3718,36 +3716,40 @@ fn live_buf_uav_sub(va: u64, len: u64) {
     }
 }
 
-/// Refcounted virtual-address ranges `[va, va + len)` of all [`TypedView`]s
-/// currently live in any [`MetalHeap`] descriptor slot. Used by buffer
-/// barriers to detect when a buffer is aliased by a `MTLTextureTypeTextureBuffer`
-/// (which accesses memory through Apple Silicon's texture cache) without
-/// widening plain structured/raw buffer barriers to textures.
-static LIVE_TYPED_RANGES: RwLock<Option<HashMap<(u64, u64), u32>>> = RwLock::new(None);
+/// Refcounted `(va, len, view_handle, shadow_buf_handle)` entries for all
+/// [`TypedView`]s currently live in any [`MetalHeap`] descriptor slot. Used by
+/// buffer barriers to detect when a buffer is aliased by a
+/// `MTLTextureTypeTextureBuffer` (which accesses memory through Apple Silicon's
+/// texture cache) and to name those exact texture-buffer views (and any shadow
+/// buffers) in `memoryBarrierWithResources` instead of falling back to a full
+/// compute scope barrier.
+static LIVE_TYPED_RANGES: RwLock<Option<HashMap<(u64, u64, Handle, Handle), u32>>> = RwLock::new(None);
 static LIVE_TYPED_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-fn live_typed_range_add(va: u64, len: u64) {
+fn live_typed_range_add(va: u64, len: u64, view_handle: Handle, shadow_buf_handle: Handle) {
     if va == 0 || len == 0 {
         return;
     }
+    let key = (va, len, view_handle, shadow_buf_handle);
     let mut guard = LIVE_TYPED_RANGES.write().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(HashMap::default);
-    let count = map.entry((va, len)).or_insert(0);
+    let count = map.entry(key).or_insert(0);
     if *count == 0 {
         LIVE_TYPED_COUNT.fetch_add(1, Ordering::Release);
     }
     *count = count.saturating_add(1);
 }
 
-fn live_typed_range_sub(va: u64, len: u64) {
+fn live_typed_range_sub(va: u64, len: u64, view_handle: Handle, shadow_buf_handle: Handle) {
     if va == 0 || len == 0 {
         return;
     }
+    let key = (va, len, view_handle, shadow_buf_handle);
     let mut guard = LIVE_TYPED_RANGES.write().unwrap_or_else(|e| e.into_inner());
     let Some(map) = guard.as_mut() else { return };
-    if let Some(count) = map.get_mut(&(va, len)) {
+    if let Some(count) = map.get_mut(&key) {
         if *count <= 1 {
-            map.remove(&(va, len));
+            map.remove(&key);
             LIVE_TYPED_COUNT.fetch_sub(1, Ordering::Release);
         } else {
             *count -= 1;
@@ -3947,7 +3949,47 @@ pub(crate) fn has_live_typed_range(va: u64, len: u64) -> bool {
     let end = va.saturating_add(len);
     let guard = LIVE_TYPED_RANGES.read().unwrap_or_else(|e| e.into_inner());
     let Some(map) = guard.as_ref() else { return false };
-    map.keys().any(|&(s, l)| va < s.saturating_add(l) && s < end)
+    map.keys().any(|&(s, l, _, _)| va < s.saturating_add(l) && s < end)
+}
+
+/// Appends the `MTLTextureTypeTextureBuffer` handle (and any shadow buffer
+/// handle) of every live [`TypedView`] overlapping `[va, va + len)` into `out`,
+/// up to `max_len` total entries. Returns `false` if any overlapping view has
+/// a missing handle or would exceed `max_len` (caller must fall back to a
+/// scope barrier).
+pub(crate) fn collect_live_typed_handles(
+    va: u64,
+    len: u64,
+    out: &mut Vec<(Handle, Option<(u64, u64, u64)>)>,
+    max_len: usize,
+) -> bool {
+    if va == 0 || len == 0 || LIVE_TYPED_COUNT.load(Ordering::Acquire) == 0 {
+        return true;
+    }
+    let end = va.saturating_add(len);
+    let guard = LIVE_TYPED_RANGES.read().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_ref() else { return true };
+    for &(s, l, vh, sbh) in map.keys() {
+        if !(va < s.saturating_add(l) && s < end) {
+            continue;
+        }
+        if vh == 0 {
+            return false;
+        }
+        if !out.iter().any(|&(h, _)| h == vh) {
+            if out.len() >= max_len {
+                return false;
+            }
+            out.push((vh, None));
+        }
+        if sbh != 0 && !out.iter().any(|&(h, _)| h == sbh) {
+            if out.len() >= max_len {
+                return false;
+            }
+            out.push((sbh, None));
+        }
+    }
+    true
 }
 impl Drop for TypedView {
     fn drop(&mut self) {
@@ -5944,15 +5986,18 @@ mod tests {
     fn live_typed_ranges_refcount_and_overlap() {
         let base = 0x7000_0000_1000u64;
         assert!(!has_live_typed_range(base, 256));
-        live_typed_range_add(base, 256);
-        live_typed_range_add(base, 256);
+        live_typed_range_add(base, 256, 101, 202);
+        live_typed_range_add(base, 256, 101, 202);
         assert!(has_live_typed_range(base, 64));
         assert!(has_live_typed_range(base + 200, 128));
         assert!(!has_live_typed_range(base + 256, 64));
         assert!(!has_live_typed_range(base - 64, 64));
-        live_typed_range_sub(base, 256);
+        let mut handles = Vec::new();
+        assert!(collect_live_typed_handles(base, 64, &mut handles, 8));
+        assert_eq!(handles, vec![(101, None), (202, None)]);
+        live_typed_range_sub(base, 256, 101, 202);
         assert!(has_live_typed_range(base, 64), "refcount 2 -> 1 stays live");
-        live_typed_range_sub(base, 256);
+        live_typed_range_sub(base, 256, 101, 202);
         assert!(!has_live_typed_range(base, 64), "refcount 1 -> 0 clears range");
     }
 }

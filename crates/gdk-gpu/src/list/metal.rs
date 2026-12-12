@@ -1782,10 +1782,12 @@ impl Recording {
                 // Even for NULL-resource UAV barriers, if every write in `emit_scope`
                 // has a concrete tracked Metal handle (<= 8 total), synchronize only
                 // those exact resources instead of draining the entire GPU.
-                // Skip handle-narrowing when `emit_typed` is set: `memoryBarrierWithResources`
-                // on an `MTLBuffer` cannot flush/invalidate `MTLTextureTypeTextureBuffer` views.
+                // When `emit_typed` is set, also include every live overlapping
+                // `MTLTextureTypeTextureBuffer` view (and any shadow buffer) so
+                // `memoryBarrierWithResources` flushes/invalidates the texture cache
+                // for those views without falling back to a full compute scope barrier.
                 let mut wave_res: Vec<(Handle, Option<(u64, u64, u64)>)> = Vec::new();
-                let mut exact = !emit_typed;
+                let mut exact = true;
                 if emit_scope & 1 != 0 {
                     if !self.wave.unk_buf_w && !self.wave.buf_write_handles_overflow && !self.wave.buf_write_handles.is_empty() {
                         wave_res.extend(
@@ -1794,6 +1796,24 @@ impl Recording {
                                 .iter()
                                 .map(|&(h, fix)| (h, fix.map(|(va, len)| (va, 0, len)))),
                         );
+                        if emit_typed {
+                            let buf_count = wave_res.len();
+                            for &(_, fix) in &self.wave.buf_write_handles {
+                                let Some((va, len)) = fix else {
+                                    exact = false;
+                                    break;
+                                };
+                                if !crate::descriptor::metal::collect_live_typed_handles(va, len, &mut wave_res, 8) {
+                                    exact = false;
+                                    break;
+                                }
+                            }
+                            if wave_res.len() == buf_count {
+                                // `emit_typed` was triggered by shader metadata before any
+                                // overlapping `TypedView` was materialized; keep scope fallback.
+                                exact = false;
+                            }
+                        }
                     } else {
                         exact = false;
                     }

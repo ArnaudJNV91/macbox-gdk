@@ -1121,7 +1121,12 @@ static NTSTATUS submit(void *p)
                             st_bc_skip++;
                         }
                     } else if (header & K_BARRIER_SCOPE_BUF_ONLY) {
-                        if (compute_dirty & 4) {
+                        if (n_res && (header & K_BARRIER_TYPED_TEX)) {
+                            // Planner explicitly resolved both the backing MTLBuffer(s) and all
+                            // live overlapping MTLTextureTypeTextureBuffer views into `bres`.
+                            rbar_scope = (compute_dirty & 4) ? 3 : 1;
+                            compute_dirty &= ~4;
+                        } else if (compute_dirty & 4) {
                             // A prior typed-buffer UAV wrote via the texture cache: flush both
                             // caches unconditionally even if `K_BARRIER_TYPED_TEX` was missed at
                             // command-list recording time before `sync_heaps()` materialized the view.
@@ -1155,11 +1160,12 @@ static NTSTATUS submit(void *p)
                         if (compute_dirty & 6) scope |= MTLBarrierScopeTextures;
                         if (scope == 0) {
                             st_bc_skip++;
-                        } else if (n_res && !(compute_dirty & 4)) {
+                        } else if (n_res && (!(compute_dirty & 4) || (header & K_BARRIER_TYPED_TEX))) {
                             // Preserve per-resource narrowing even while `typed_read_inval_pending`
                             // is armed; `FLUSH_TYPED_READ_INVAL` still fires before typed readers.
                             rbar_scope = ((scope & MTLBarrierScopeBuffers) ? 1 : 0)
                                 | ((scope & MTLBarrierScopeTextures) ? 2 : 0);
+                            if (header & K_BARRIER_TYPED_TEX) compute_dirty &= ~4;
                         } else {
                             if (scope != (MTLBarrierScopeBuffers | MTLBarrierScopeTextures)) st_bc_narrow++;
                             fn_c_bar(compute, sel_c_bar, scope);
@@ -4267,8 +4273,15 @@ static NTSTATUS make_sampler(void *p)
         d.normalizedCoordinates = a->normalized != 0;
         d.supportArgumentBuffers = YES;
         // Min/max filtering (depth pyramids); macOS 26 and later.
+        // Use objc_msgSend so the bridge still builds against macOS 15 SDKs
+        // where MTLSamplerReductionMode / reductionMode are not declared.
         if (a->reduction) {
-            if (@available(macOS 26.0, *)) d.reductionMode = (MTLSamplerReductionMode)a->reduction;
+            if (@available(macOS 26.0, *)) {
+                SEL sel = @selector(setReductionMode:);
+                if ([d respondsToSelector:sel]) {
+                    ((void (*)(id, SEL, NSUInteger))objc_msgSend)(d, sel, (NSUInteger)a->reduction);
+                }
+            }
         }
         id<MTLSamplerState> s = [device newSamplerStateWithDescriptor:d];
         if (!s) return 0;

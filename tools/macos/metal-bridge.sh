@@ -4481,7 +4481,7 @@ static NTSTATUS present(void *p)
                        && !atomic_load_explicit(&fg_snap_cal, memory_order_relaxed)
                        && atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
                        && (inflight <= 1 || (inflight == 2 && ema_us < 115000)));
-        id<CAMetalDrawable> drawable_interp = want_fg ? [layer nextDrawable] : nil;
+        id<CAMetalDrawable> __attribute__((unused)) drawable_interp = want_fg ? [layer nextDrawable] : nil;
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         a->waited_ns = now_ns() - asked;
         if (!drawable) {

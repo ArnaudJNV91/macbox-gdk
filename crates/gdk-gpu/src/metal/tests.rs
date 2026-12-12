@@ -5965,6 +5965,9 @@ kernel void main_cs(
     let bv = m
         .buffer_view(wd.handle, 0, N as u64, format::mtl::R32_UINT, 4)
         .expect("R32_UINT texture_buffer view");
+    let bv2 = m
+        .buffer_view(wd.handle, 0, N as u64, format::mtl::R32_UINT, 4)
+        .expect("second R32_UINT texture_buffer view");
     unsafe {
         let views = heap.at.cast::<TestEntry>();
         views.add(0).write(TestEntry { gpu: 0, view: bv.resource_id, metadata: (N * 4) as u64 });
@@ -5972,6 +5975,7 @@ kernel void main_cs(
         views.add(2).write(TestEntry { gpu: wd.gpu + 0x10000, view: 0, metadata: (N * 4) as u64 });
         views.add(3).write(TestEntry { gpu: wd.gpu + 0x20000, view: 0, metadata: (N * 4) as u64 });
         views.add(4).write(TestEntry { gpu: wd.gpu + 0x30000, view: 0, metadata: (N * 4) as u64 });
+        views.add(5).write(TestEntry { gpu: 0, view: bv2.resource_id, metadata: (N * 4) as u64 });
     }
     let args = |a: u32, b: u32| -> [u8; 16] {
         let mut out = [0u8; 16];
@@ -6048,9 +6052,44 @@ kernel void main_cs(
             assert_eq!(dwords[0x10000 / 4 + i], tag4 | i as u32, "iter {iter} case 4a (typed->inline_copy) at {i}");
             assert_eq!(dwords[0x20000 / 4 + i], tag5 | i as u32, "iter {iter} case 4b (typed->tex_only->typed) at {i}");
         }
+
+        // 5. Resource-narrowed typed-buffer barriers (#252): naming both the backing
+        //    MTLBuffer and all live MTLTextureTypeTextureBuffer views in
+        //    `memoryBarrierWithResources` must order typed->plain, typed->other-typed-view,
+        //    and plain->typed without falling back to a full compute scope barrier.
+        let tag6 = base | 0x770000;
+        let tag7 = base | 0x880000;
+        let mut s3 = Stream::default();
+        // Prime caches on plain + both typed views inside the same encoder.
+        s3.dispatch_with_flags(p_pr.handle, p_pr.threads, (wh.handle, ws.handle), &args(1, 2), GROUPS, f_pr);
+        s3.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(5, 3), GROUPS, f_tr);
+        s3.barrier();
+        // 5a: typed write (bv) -> resource barrier [wd, bv, bv2] -> plain read + bv2 read.
+        s3.dispatch_with_flags(p_tw.handle, p_tw.threads, (wh.handle, ws.handle), &args(0, tag6), GROUPS, f_tw);
+        s3.barrier_resources(
+            Stream::BARRIER_SCOPE_BUF_ONLY_BIT | Stream::BARRIER_TYPED_TEX_BIT,
+            &[wd.handle, bv.handle, bv2.handle],
+        );
+        s3.dispatch_with_flags(p_pr.handle, p_pr.threads, (wh.handle, ws.handle), &args(1, 2), GROUPS, f_pr);
+        s3.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(5, 3), GROUPS, f_tr);
+        s3.barrier();
+        // 5b: plain write (wd) -> resource barrier [wd, bv, bv2] -> bv2 read.
+        s3.dispatch_with_flags(p_pw.handle, p_pw.threads, (wh.handle, ws.handle), &args(1, tag7), GROUPS, f_pw);
+        s3.barrier_resources(
+            Stream::BARRIER_SCOPE_BUF_ONLY_BIT | Stream::BARRIER_TYPED_TEX_BIT,
+            &[wd.handle, bv.handle, bv2.handle],
+        );
+        s3.dispatch_with_flags(p_tr.handle, p_tr.threads, (wh.handle, ws.handle), &args(5, 4), GROUPS, f_tr);
+        let serial3 = m.submit(&mut s3).expect("submit part 3");
+        assert!(m.wait(serial3, Duration::from_secs(5)) >= serial3, "GPU did not finish part 3");
+        for i in 0..N {
+            assert_eq!(dwords[0x10000 / 4 + i], tag6 | i as u32, "iter {iter} case 5a (typed->res_bar->plain) at {i}");
+            assert_eq!(dwords[0x20000 / 4 + i], tag6 | i as u32, "iter {iter} case 5a (typed->res_bar->bv2) at {i}");
+            assert_eq!(dwords[0x30000 / 4 + i], tag7 | i as u32, "iter {iter} case 5b (plain->res_bar->bv2) at {i}");
+        }
     }
     assert_eq!(m.errors(), errors_before, "typed-buffer barrier regression test produced GPU errors");
-    for h in [wh.handle, ws.handle, wd.handle, bv.handle, p_tw.handle, p_tr.handle, p_pw.handle, p_pr.handle] {
+    for h in [wh.handle, ws.handle, wd.handle, bv.handle, bv2.handle, p_tw.handle, p_tr.handle, p_pw.handle, p_pr.handle] {
         m.release(h);
     }
 }
