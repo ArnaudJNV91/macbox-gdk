@@ -441,7 +441,7 @@ cleanup() {
         kill -TERM "$RUN_PID" 2>/dev/null || true
         # Give macbox_metal teardown time to drain and end residency cleanly so
         # AGXDeviceUserClient is not left wedged in ?E by a premature SIGKILL.
-        for _ in 1 2 3 4 5 6 7 8 9 10; do
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
             kill -0 "$RUN_PID" 2>/dev/null || break
             sleep 1
         done

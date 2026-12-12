@@ -355,13 +355,24 @@ fn install_console_ctrl_shutdown() {
             handler: Option<unsafe extern "system" fn(u32) -> i32>,
             add: i32,
         ) -> i32;
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
     }
     unsafe extern "system" fn on_ctrl(_ctrl_type: u32) -> i32 {
         gdk_gpu::shutdown();
-        0
+        // Terminate immediately after clean GPU teardown: returning FALSE (0)
+        // under Wine lets multi-threaded titles keep submitting frames after
+        // residency teardown until `wineserver -k` sends SIGKILL, which can
+        // wedge AGXDeviceUserClient in kernel `?E`.
+        // SAFETY: `GetCurrentProcess` returns the pseudo-handle for this process
+        // and `gdk_gpu::shutdown()` has already drained and ended Metal residency.
+        unsafe {
+            let _ = TerminateProcess(GetCurrentProcess(), 0);
+        }
+        1
     }
     // SAFETY: registers a process-wide console control handler that runs
-    // idempotent GPU teardown and returns FALSE (0) to let default exit proceed.
+    // idempotent GPU teardown and terminates the process cleanly.
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(on_ctrl), 1);
     }

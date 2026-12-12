@@ -375,7 +375,7 @@ end_prefix() {
     if [ -n "$WINE_PID" ] && kill -0 "$WINE_PID" 2> /dev/null; then
         kill -TERM "$WINE_PID" 2> /dev/null || true
         wtries=0
-        while kill -0 "$WINE_PID" 2> /dev/null && [ "$wtries" -lt 60 ]; do
+        while kill -0 "$WINE_PID" 2> /dev/null && [ "$wtries" -lt 100 ]; do
             sleep 0.1
             wtries=$((wtries + 1))
         done
