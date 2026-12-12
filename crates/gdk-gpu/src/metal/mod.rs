@@ -516,6 +516,21 @@ impl Metal {
         a.native != 0
     }
 
+    /// Sets an adaptive trigger (`target` 0 left, 1 right) or the light
+    /// (`target` 2) of every native controller that has it; the kinds and
+    /// values are the bridge's (`gamepad_effect`). Whether any had it.
+    pub(crate) fn gamepad_effect(&self, target: u32, kind: u32, values: [f64; 12]) -> bool {
+        let mut a = bridge::GamepadEffectArgs {
+            target: u64::from(target),
+            kind: u64::from(kind),
+            native: 0,
+            v: values,
+        };
+        // SAFETY: the entry's struct.
+        unsafe { self.bridge.call(Call::GamepadEffect, &mut a) };
+        a.native != 0
+    }
+
     pub(crate) fn poll_gamepad(&self, slot: usize) -> Option<(u32, f32, f32, f32, f32, f32, f32)> {
         let mut a = bridge::PollGamepadArgs {
             slot: slot as u64,

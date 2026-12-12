@@ -4745,6 +4745,77 @@ static NTSTATUS rumble_gamepad(void *p)
 }
 
 
+// A pad effect beyond the two motors, for every connected controller that has
+// the part: `target` 0 and 1 are the left and right adaptive trigger of a
+// DualSense, 2 is a controller's light. Positions, strengths, amplitudes and
+// the frequency arrive as GameController takes them, 0 to 1.
+// Trigger kinds: 0 off, 1 feedback (start, strength), 2 weapon (start, end,
+// strength), 3 vibration (start, amplitude, frequency), 4 feedback by position
+// (ten strengths), 5 vibration by position (frequency, ten amplitudes),
+// 6 slope (start, end, start strength, end strength). Light: red, green, blue.
+// Called from the title's own thread, so it takes its controllers from the
+// framework and not from the slots `poll_gamepad` keeps.
+struct gamepad_effect_args { u64 target, kind, native; double v[12]; };
+static NTSTATUS gamepad_effect(void *p)
+{
+    struct gamepad_effect_args *a = p;
+    const u64 target = a->target, kind = a->kind;
+    float v[12];
+    for (int i = 0; i < 12; i++) {
+        const double x = a->v[i];
+        v[i] = x > 0.0 ? (x < 1.0 ? (float)x : 1.0f) : 0.0f;
+    }
+    a->native = 0;
+    if (target > 2) return 0;
+    @autoreleasepool {
+        for (GCController *controller in [GCController controllers]) {
+            if (target == 2) {
+                GCDeviceLight *light = controller.light;
+                if (!light) continue;
+                light.color = [[GCColor alloc] initWithRed:v[0] green:v[1] blue:v[2]];
+                a->native = 1;
+                continue;
+            }
+            GCExtendedGamepad *gp = controller.extendedGamepad;
+            if (![gp isKindOfClass:[GCDualSenseGamepad class]]) continue;
+            GCDualSenseGamepad *pad = (GCDualSenseGamepad *)gp;
+            GCDualSenseAdaptiveTrigger *trigger = target == 0 ? pad.leftTrigger : pad.rightTrigger;
+            if (!trigger) continue;
+            a->native = 1;
+            switch (kind) {
+            case 1:
+                [trigger setModeFeedbackWithStartPosition:v[0] resistiveStrength:v[1]];
+                break;
+            case 2:
+                [trigger setModeWeaponWithStartPosition:v[0] endPosition:v[1] resistiveStrength:v[2]];
+                break;
+            case 3:
+                [trigger setModeVibrationWithStartPosition:v[0] amplitude:v[1] frequency:v[2]];
+                break;
+            case 4: {
+                GCDualSenseAdaptiveTriggerPositionalResistiveStrengths strengths;
+                for (int i = 0; i < GCDualSenseAdaptiveTriggerDiscretePositionCount; i++) strengths.values[i] = v[i];
+                [trigger setModeFeedbackWithResistiveStrengths:strengths];
+                break;
+            }
+            case 5: {
+                GCDualSenseAdaptiveTriggerPositionalAmplitudes amplitudes;
+                for (int i = 0; i < GCDualSenseAdaptiveTriggerDiscretePositionCount; i++) amplitudes.values[i] = v[1 + i];
+                [trigger setModeVibrationWithAmplitudes:amplitudes frequency:v[0]];
+                break;
+            }
+            case 6:
+                [trigger setModeSlopeFeedbackWithStartPosition:v[0] endPosition:v[1] startStrength:v[2] endStrength:v[3]];
+                break;
+            default:
+                [trigger setModeOff];
+                break;
+            }
+        }
+    }
+    return 0;
+}
+
 // Polls native macOS GameController.framework (DualShock 4, DualSense, Xbox)
 // over Bluetooth or USB for slot `a->slot`.
 struct poll_gamepad_args {
@@ -6165,6 +6236,13 @@ static NTSTATUS shutdown_gpu(void *p)
     @autoreleasepool {
         struct shutdown_args *a = p;
         int for_exit = (!a) || ((a->flags & 1ull) == 0);
+        if (for_exit) {
+            // A pad keeps a trigger effect after the process that set it ends.
+            struct gamepad_effect_args off = {0};
+            gamepad_effect(&off);
+            off.target = 1;
+            gamepad_effect(&off);
+        }
         u64 drained = 0, bumped = 0, res = 0;
         teardown_gpu_state(for_exit ? "process shutdown" : "requested teardown", for_exit, &drained, &bumped, &res);
         if (a) {
@@ -6286,5 +6364,6 @@ __attribute__((visibility("default"))) const void *__wine_unix_call_funcs[] = {
     vm_detach,
     host_memory,
     rumble_gamepad,
+    gamepad_effect,
 };
 OBJC
