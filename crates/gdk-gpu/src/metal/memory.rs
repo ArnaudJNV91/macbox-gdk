@@ -871,8 +871,6 @@ pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
         collect(p.handle, p.wrap_id);
         // A root view's reads have no known end: mark its first page and ensure residency.
         note_page_used(va, 1);
-        // A span over lazy physical slices never went through `place_in`.
-        promote_lazy_phys_handle(p.handle);
         ensure_resident(p.handle);
     }
     found
@@ -998,6 +996,10 @@ fn span_for_root_view(map: &BTreeMap<usize, Box<Wrap>>, va: usize, first: usize,
     }
     let now = crate::frame::current();
     let (wrap, new_handle) = if same_section {
+        // Unlike `translate_checked`, nothing here has been through `place_in`,
+        // so a lazy section may still be outside the residency set. Once, before
+        // the span is published: cache hits then reuse it as it is.
+        promote_lazy_phys_handle(first_handle);
         (
             Wrap {
                 len: run_len,
@@ -3843,9 +3845,11 @@ mod tests {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
         const PAGE: usize = 64 << 10;
         let heap = crate::alias::MetalPhysicalHeap::new(2 * PAGE).expect("MetalPhysicalHeap");
-        // SAFETY: fresh 2-page VA range to remap onto `heap`.
-        let base = unsafe { VirtualAlloc(std::ptr::null(), 2 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
-        assert_ne!(base, 0);
+        // A spare page on each side, so no unrelated wrap can join the span.
+        // SAFETY: fresh VA range, its middle two pages remapped onto `heap`.
+        let region = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(region, 0);
+        let base = region + PAGE;
         for k in 0..2 {
             // SAFETY: our committed view, `heap` outlives it.
             assert!(unsafe { heap.alias_view(base + k * PAGE, k * PAGE, PAGE) }, "alias_view page {k}");
@@ -3862,7 +3866,7 @@ mod tests {
 
         unwrap(base, 2 * PAGE);
         // SAFETY: our reservation, no longer mapped by the registry.
-        unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) };
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
         assert!(!pending, "the GPU was handed a section outside the residency set");
     }
 
