@@ -251,40 +251,7 @@ static NTSTATUS submit(void *p)
         // An indirect-argument barrier (no K_BARRIER_NO_IND) since the last
         // MACBOX_METAL_INDIRECT_COMPUTE_CUT commit: only then can earlier work in
         // this command buffer have produced arguments the title wants ordered.
-        // 0 = none, 1 = full/untracked barrier (cut before any indirect compute),
-        // 2 = exact buffer handles recorded in `ind_cut_res[0..ind_cut_res_n]`.
         int ind_cut_barrier = 0;
-        u64 ind_cut_res[32];
-        size_t ind_cut_res_n = 0;
-#define NOTE_IND_CUT(hdr_, rp_, rn_) do { \
-            if (!((hdr_) & K_BARRIER_NO_IND) && cb_wrote_buf_since_cut && ind_cut_barrier != 1) { \
-                u64 _nr = (rn_); \
-                if (_nr == 0) { \
-                    ind_cut_barrier = 1; \
-                    ind_cut_res_n = 0; \
-                } else { \
-                    const u64 *_rp = (rp_); \
-                    ind_cut_barrier = 2; \
-                    for (u64 _ri = 0; _ri < _nr; _ri++) { \
-                        u64 _h = _rp[_ri]; \
-                        if (!_h) { ind_cut_barrier = 1; ind_cut_res_n = 0; break; } \
-                        int _seen = 0; \
-                        for (size_t _si = 0; _si < ind_cut_res_n; _si++) { \
-                            if (ind_cut_res[_si] == _h) { _seen = 1; break; } \
-                        } \
-                        if (!_seen) { \
-                            if (ind_cut_res_n < 32) { \
-                                ind_cut_res[ind_cut_res_n++] = _h; \
-                            } else { \
-                                ind_cut_barrier = 1; \
-                                ind_cut_res_n = 0; \
-                                break; \
-                            } \
-                        } \
-                    } \
-                } \
-            } \
-        } while (0)
         u64 gprof_sb_cap = 0;
         id<MTLCounterSampleBuffer> gprof_sb = (st_on >= 2) ? gprof_acquire_sb(&gprof_slot, &gprof_sb_cap) : nil;
         MTLTimestamp gprof_min_ts = 0;
@@ -493,8 +460,6 @@ static NTSTATUS submit(void *p)
             commands = nil; \
             cb_encoded = 0; \
             cb_wrote_buf_since_cut = 0; \
-            ind_cut_barrier = 0; \
-            ind_cut_res_n = 0; \
             cb_fence_armed = 0; \
             rfence_armed = 0; \
             render_barrier_pending = 0; \
@@ -517,8 +482,6 @@ static NTSTATUS submit(void *p)
             WAIT_FOR_MFX_DEPS(commands); \
             cb_encoded = 0; \
             cb_wrote_buf_since_cut = 0; \
-            ind_cut_barrier = 0; \
-            ind_cut_res_n = 0; \
             cb_fence_armed = 0; \
             rfence_armed = 0; \
             render_barrier_pending = 0; \
@@ -724,26 +687,17 @@ static NTSTATUS submit(void *p)
                     // Only after an indirect-argument barrier: a run of indirect
                     // dispatches behind one barrier commits once, not once each.
                     if (indirect_compute_cut && ind_cut_barrier && cb_wrote_buf_since_cut && cb_encoded && o[1]) {
-                        int need_cut = (ind_cut_barrier == 1);
-                        if (!need_cut) {
-                            for (size_t _si = 0; _si < ind_cut_res_n; _si++) {
-                                if (ind_cut_res[_si] == o[1]) { need_cut = 1; break; }
-                            }
-                        }
-                        if (need_cut) {
-                            ind_cut_barrier = 0;
-                            ind_cut_res_n = 0;
-                            FLUSH_PRE_MFX();
-                            // No event waits here (unlike after MetalFX): those drain the GPU on
-                            // every such dispatch. This queue runs its command buffers in order,
-                            // and the fences the committed encoders updated still order the
-                            // next encoder's work after theirs.
-                            commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
-                            cb_encoded = 0;
-                            cb_wrote_buf_since_cut = 0;
-                            cb_fence_armed = 1;
-                            rfence_armed = 1;
-                        }
+                        ind_cut_barrier = 0;
+                        FLUSH_PRE_MFX();
+                        // No event waits here (unlike after MetalFX): those drain the GPU on
+                        // every such dispatch. This queue runs its command buffers in order,
+                        // and the fences the committed encoders updated still order the
+                        // next encoder's work after theirs.
+                        commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:indirect", (unsigned long long)(last_serial + 1)] : nil);
+                        cb_encoded = 0;
+                        cb_wrote_buf_since_cut = 0;
+                        cb_fence_armed = 1;
+                        rfence_armed = 1;
                     }
                     COMPUTE
                     if (direct_dispatch(o, direct_ind_c)) {
@@ -1119,7 +1073,7 @@ static NTSTATUS submit(void *p)
                 }
                 break;
             case K_BARRIER: {
-                NOTE_IND_CUT(header, o, (len > 1 && len <= 9) ? (len - 1) : 0);
+                if (!(header & K_BARRIER_NO_IND) && cb_wrote_buf_since_cut) ind_cut_barrier = 1;
                 if (compute && compute_dirty) {
                     u64 covered = compute_fence_run(w + at, a->words - at, direct_ind_c,
                         compute_wrote_since_enc, ind_c_saw_barrier, clamped_at || rect_offs);
@@ -1276,7 +1230,7 @@ static NTSTATUS submit(void *p)
                                 }
                                 if (!(nh & K_BARRIER_NO_IND)) {
                                     ind_c_saw_barrier = 1;
-                                    NOTE_IND_CUT(nh, w + at + len + 1, (nl > 1 && nl <= 9) ? (nl - 1) : 0);
+                                    if (cb_wrote_buf_since_cut) ind_cut_barrier = 1;
                                 }
                                 if (rfence_armed && !(nh & (K_BARRIER_NO_RENDER | K_BARRIER_RENDER_FRAG_ONLY)))
                                     render_barrier_pending = 1;
@@ -3594,7 +3548,6 @@ static NTSTATUS submit(void *p)
 #undef START_POST_MFX_CB
 #undef WAIT_FOR_MFX_DEPS
 #undef FLUSH_PRE_MFX
-#undef NOTE_IND_CUT
 #undef FG_SNAP_RUN
 #undef FLUSH_RESIDENCY
 #undef COMPUTE
