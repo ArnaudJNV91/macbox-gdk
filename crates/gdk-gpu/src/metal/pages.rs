@@ -395,6 +395,7 @@ impl Owners {
     }
 
     fn cover_inner(&mut self, start: u64, len: u64, delta: i32, mark_exposed: bool) {
+        let mut last_promoted = None;
         for (page, _) in pages(start, len) {
             let Some(entry) = self.entry(page, delta > 0) else { continue };
             let count = &mut self.blocks[entry / BLOCK - 1].covered[entry % BLOCK];
@@ -407,6 +408,17 @@ impl Owners {
                 let mask = 1u64 << (p & 63);
                 if after {
                     let named = self.named(entry);
+                    // Before the tables hand the slice's GPU address to
+                    // shaders: a lazy physical section is outside the
+                    // residency set until something makes it resident, and
+                    // a cover reaches wraps no translation has touched.
+                    if let Some((id, _)) = named
+                        && last_promoted != Some(id)
+                        && let Some(Some(n)) = self.ids.get(id as usize)
+                    {
+                        super::memory::promote_lazy_phys_gpu(n.gpu);
+                        last_promoted = Some(id);
+                    }
                     if mark_exposed
                         && let Some((id, _)) = named
                         && let Some(Some(n)) = self.ids.get_mut(id as usize)

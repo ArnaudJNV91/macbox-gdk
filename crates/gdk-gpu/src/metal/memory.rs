@@ -614,13 +614,16 @@ fn touch_used(w: &Wrap) {
 /// Synchronized lazy residency promotion for `MetalPhysicalHeap` backing chunks
 /// allocated with `new_buffer_on_demand(.., true)`: multiple `wrap_slice` views share one
 /// chunk handle, so promotion happens once atomically on first GPU use.
-static LAZY_PHYS: Mutex<Option<std::collections::HashMap<Handle, std::sync::Arc<Once>>>> = Mutex::new(None);
+///
+/// Each entry also holds the chunk's GPU range (`gpu`, `len`): the page table
+/// names a slice by GPU address alone ([`promote_lazy_phys_gpu`]).
+static LAZY_PHYS: Mutex<Option<std::collections::HashMap<Handle, (std::sync::Arc<Once>, u64, u64)>>> = Mutex::new(None);
 static LAZY_PHYS_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-pub(crate) fn register_lazy_phys_handle(handle: Handle) {
+pub(crate) fn register_lazy_phys_handle(handle: Handle, gpu: u64, len: u64) {
     let mut guard = LAZY_PHYS.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(std::collections::HashMap::new);
-    if map.insert(handle, std::sync::Arc::new(Once::new())).is_none() {
+    if map.insert(handle, (std::sync::Arc::new(Once::new()), gpu, len)).is_none() {
         LAZY_PHYS_COUNT.fetch_add(1, Ordering::Release);
     }
 }
@@ -650,15 +653,48 @@ pub(crate) fn promote_lazy_phys_handle(handle: Handle) {
     }
     let once = {
         let guard = LAZY_PHYS.lock().unwrap_or_else(|e| e.into_inner());
-        guard.as_ref().and_then(|m| m.get(&handle).cloned())
+        guard.as_ref().and_then(|m| m.get(&handle).map(|e| e.0.clone()))
     };
     if let Some(once) = once {
-        once.call_once(|| {
-            if let Some(m) = super::metal() {
-                m.set_resident(handle, true);
-            }
-            unregister_lazy_phys_handle(handle);
-        });
+        promote_lazy_phys_once(handle, &once);
+    }
+}
+
+fn promote_lazy_phys_once(handle: Handle, once: &Once) {
+    once.call_once(|| {
+        if let Some(m) = super::metal() {
+            m.set_resident(handle, true);
+        }
+        unregister_lazy_phys_handle(handle);
+    });
+}
+
+/// [`promote_lazy_phys_handle`] for the lazy chunk holding GPU address `gpu`,
+/// if one does: what `pages` calls before its tables name a slice, as a
+/// shader that follows a title pointer through them reads the chunk without
+/// any translation (`place_in`) having seen it. Takes neither `WRAPS` nor
+/// `pages`' own lock, so it may be called under either.
+pub(crate) fn promote_lazy_phys_gpu(gpu: u64) {
+    if LAZY_PHYS_COUNT.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let found = {
+        let guard = LAZY_PHYS.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .as_ref()
+            .and_then(|m| m.iter().find(|(_, e)| (e.1..e.1.saturating_add(e.2)).contains(&gpu)).map(|(&h, e)| (h, e.0.clone())))
+    };
+    if let Some((handle, once)) = found {
+        promote_lazy_phys_once(handle, &once);
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let n = SAID.fetch_add(1, Ordering::Relaxed);
+        if n < 4 {
+            tracing::info!(
+                gpu = format_args!("{gpu:#x}"),
+                section = handle,
+                "metal: a page-table cover names a lazy physical section no translation made resident; made resident"
+            );
+        }
     }
 }
 
@@ -3908,6 +3944,48 @@ mod tests {
         // SAFETY: our reservation, no longer mapped by the registry.
         unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
         assert!(!pending, "the GPU was handed a section outside the residency set");
+    }
+
+    #[test]
+    fn a_page_table_cover_makes_a_neighbouring_lazy_section_resident() {
+        let name = "a_page_table_cover_makes_a_neighbouring_lazy_section_resident";
+        if super::super::metal().is_none() || !crate::watch::wine_darwin() {
+            println!("SKIPPED {name}: requires the Metal bridge under macOS Wine");
+            return;
+        }
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const PAGE: usize = 64 << 10;
+        // Two sections, as one allocation split into chunks has: the last page
+        // of one and the first of the next, mapped side by side.
+        let low = crate::alias::MetalPhysicalHeap::new(PAGE).expect("MetalPhysicalHeap");
+        let high = crate::alias::MetalPhysicalHeap::new(PAGE).expect("MetalPhysicalHeap");
+        // SAFETY: fresh VA range, its middle two pages remapped onto the sections.
+        let region = unsafe { VirtualAlloc(std::ptr::null(), 4 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(region, 0);
+        let base = region + PAGE;
+        for (k, heap) in [&low, &high].into_iter().enumerate() {
+            // SAFETY: our committed view, the section outlives it.
+            assert!(unsafe { heap.alias_view(base + k * PAGE, 0, PAGE) }, "alias_view page {k}");
+            let (handle, off, gpu) = heap.slice(0);
+            wrap_slice(base + k * PAGE, PAGE, handle, off, gpu);
+        }
+        let (low_section, high_section) = (low.slice(0).0, high.slice(0).0);
+        assert!(lazy_phys_pending(low_section) && lazy_phys_pending(high_section), "nothing has used the sections yet");
+
+        // A draw uses memory in the first section only; naming it covers the
+        // contiguous wraps too, and the tables then hold the second section's
+        // GPU address for any shader that follows a pointer into it.
+        let place = translate(base as u64, 16).expect("the first slice");
+        assert_eq!(place.handle, low_section);
+        super::super::pages::name_holding(base as u64, 16);
+        let pending = (lazy_phys_pending(low_section), lazy_phys_pending(high_section));
+
+        unwrap(base, 2 * PAGE);
+        drop((low, high));
+        // SAFETY: our reservation, no longer mapped by the registry.
+        unsafe { VirtualFree(region as *mut _, 0, MEM_RELEASE) };
+        assert!(!pending.0, "the translated section stayed outside the residency set");
+        assert!(!pending.1, "the page table names a section outside the residency set");
     }
 
     #[test]
