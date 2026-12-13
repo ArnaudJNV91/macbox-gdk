@@ -816,7 +816,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         return 0;
     };
     if gdk_gpu::metal_physical_heaps() {
-        let Some(sections) = allocate_sections(n, |pages| {
+        let Some(sections) = allocate_sections(n, phys_chunk_pages(), |pages| {
             let size = pages * PAGE;
             let metal_heap = gdk_gpu::MetalPhysicalHeap::new(size)?;
             Some(Arc::new(Section {
@@ -924,30 +924,35 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     1
 }
 
-/// Maximum pages per `MetalPhysicalHeap` chunk (`MACBOX_METAL_PHYS_CHUNK_MB`,
-/// default 32 MiB = 512 × 64 KiB pages; `0` disables chunking). Chunking lets
-/// lazy-resident physical heaps keep untouched pool pages and non-GPU slices
-/// out of Metal's wired residency set.
+/// Maximum pages per `MetalPhysicalHeap` chunk for a `MACBOX_METAL_PHYS_CHUNK_MB`
+/// value: a size in MiB (`32` is 512 × 64 KiB pages), or no limit when it is
+/// unset, `0` or not a number.
+///
+/// Chunking is opt-in. It lets lazy-resident physical heaps keep untouched
+/// pool pages and non-GPU slices out of Metal's wired residency set, but an
+/// allocation cut into chunks is several `MTLBuffer`s where it was one: memory
+/// that crosses a chunk boundary is no longer one buffer with one GPU address
+/// range. With the 32 MiB default that came with chunking, GPU work stopped
+/// completing about two minutes into streaming and the title's watchdog ended
+/// the process; one section per allocation, as before chunking, does not.
+fn phys_chunk_pages_from(value: Option<&str>) -> usize {
+    match value.and_then(|v| v.trim().parse::<usize>().ok()) {
+        None | Some(0) => usize::MAX,
+        Some(mb) => (mb.saturating_mul(1 << 20) / PAGE).max(1),
+    }
+}
+
+/// [`phys_chunk_pages_from`] for this process's `MACBOX_METAL_PHYS_CHUNK_MB`.
 fn phys_chunk_pages() -> usize {
     static PAGES: OnceLock<usize> = OnceLock::new();
-    *PAGES.get_or_init(|| {
-        let mb = std::env::var("MACBOX_METAL_PHYS_CHUNK_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(32);
-        if mb == 0 {
-            usize::MAX
-        } else {
-            (mb << 20) / PAGE
-        }
-    })
+    *PAGES.get_or_init(|| phys_chunk_pages_from(std::env::var("MACBOX_METAL_PHYS_CHUNK_MB").ok().as_deref()))
 }
 
 /// Splits a physical-page allocation across multiple Metal heaps if a single
-/// allocation exceeds `phys_chunk_pages()` or Metal's maximum buffer length.
-fn allocate_sections<T>(n: usize, mut make: impl FnMut(usize) -> Option<T>) -> Option<Vec<(usize, T)>> {
+/// allocation exceeds `chunk` pages or Metal's maximum buffer length.
+fn allocate_sections<T>(n: usize, chunk: usize, mut make: impl FnMut(usize) -> Option<T>) -> Option<Vec<(usize, T)>> {
     let mut left = n;
-    let mut limit = n.min(phys_chunk_pages().max(1));
+    let mut limit = n.min(chunk.max(1));
     let mut sections = Vec::new();
     while left != 0 {
         let size = left.min(limit);
@@ -2179,6 +2184,49 @@ mod tests {
                 false
             }
         })
+    }
+
+    /// Chunking is opt-in: with `MACBOX_METAL_PHYS_CHUNK_MB` unset, `0` or
+    /// not a number there is no chunk limit, and a size in MiB is that many
+    /// 64 KiB pages.
+    #[test]
+    fn physical_chunking_is_off_unless_a_size_is_given() {
+        for off in [None, Some("0"), Some(" 0 "), Some(""), Some("off"), Some("-1")] {
+            assert_eq!(phys_chunk_pages_from(off), usize::MAX, "{off:?}");
+        }
+        assert_eq!(phys_chunk_pages_from(Some("32")), 512);
+        assert_eq!(phys_chunk_pages_from(Some(" 16 ")), 256);
+        assert_eq!(phys_chunk_pages_from(Some("1")), 16);
+        // A size past the address space is still a limit, not an overflow.
+        assert!(phys_chunk_pages_from(Some(&usize::MAX.to_string())) >= 1);
+    }
+
+    /// Without a chunk limit an allocation is one section, so the memory a
+    /// title maps from it is one Metal buffer; a limit cuts it into sections
+    /// of at most that many pages, the last one the remainder.
+    #[test]
+    fn an_allocation_is_one_section_unless_chunked() {
+        let sizes = |n, chunk| -> Vec<usize> {
+            allocate_sections(n, chunk, Some).unwrap().into_iter().map(|(size, _)| size).collect()
+        };
+        assert_eq!(sizes(1000, phys_chunk_pages_from(None)), [1000]);
+        assert_eq!(sizes(1000, phys_chunk_pages_from(Some("0"))), [1000]);
+        assert_eq!(sizes(1000, phys_chunk_pages_from(Some("32"))), [512, 488]);
+        assert_eq!(sizes(1024, 512), [512, 512]);
+        assert_eq!(sizes(3, 0), [1, 1, 1]);
+        assert!(sizes(0, 512).is_empty());
+    }
+
+    /// A section the host will not make at one size is tried at half of it,
+    /// whether or not a chunk limit is set; nothing is made when a single
+    /// page fails.
+    #[test]
+    fn a_refused_section_is_halved_until_it_fits() {
+        let made = allocate_sections(1000, usize::MAX, |pages| (pages <= 300).then_some(pages)).unwrap();
+        let sizes: Vec<usize> = made.iter().map(|&(size, _)| size).collect();
+        assert_eq!(sizes, [250, 250, 250, 250]);
+        assert_eq!(sizes.iter().sum::<usize>(), 1000);
+        assert!(allocate_sections(4, usize::MAX, |_| None::<()>).is_none());
     }
 
     #[test]
