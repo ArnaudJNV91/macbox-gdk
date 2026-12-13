@@ -263,6 +263,28 @@ fn compute_budget_override() -> Option<u64> {
 /// the title.
 const NO_SKIP_CAP: Duration = Duration::from_secs(120);
 
+/// Longest one live frame (`frame >= 300`) waits for pipelines by the clock
+/// when uses are not skipped, from its first wait on. [`NO_SKIP_CAP`] counts
+/// the waits of every recording thread together, so by the clock a frame
+/// whose threads all wait ends only after 120 s over their number: 24 to
+/// 33 s when a few hundred pipelines are first used in one frame with none
+/// of them made (translations or the pipeline archive cold after a new
+/// build). A title that takes a frame that long for a hung GPU ends itself.
+/// Past this the frame's remaining uses are skipped, as they were at the cap,
+/// and the workers go on making the pipelines for the frames after it.
+const NO_SKIP_FRAME: Duration = Duration::from_secs(10);
+
+/// What is left of a no-skip wait: of [`NO_SKIP_CAP`] after `waited` (every
+/// thread's waits this frame), and in a live frame of [`NO_SKIP_FRAME`] after
+/// `since_first` (the time since the frame's first wait).
+fn no_skip_left(frame: u64, waited: Duration, since_first: Duration) -> Duration {
+    let left = NO_SKIP_CAP.saturating_sub(waited);
+    if frame < 300 {
+        return left;
+    }
+    left.min(NO_SKIP_FRAME.saturating_sub(since_first))
+}
+
 /// Whether a use may be skipped when its pipeline is not made within the
 /// frame's budget (`MACBOX_PIPELINE_SKIP=1`, or a budget set with
 /// `MACBOX_GRAPHICS_BUDGET_MS` / `MACBOX_COMPUTE_BUDGET_MS`). By default a
@@ -433,12 +455,21 @@ fn wait(p: &Pending, frame: u64) {
     };
     let graphics = p.graphics.is_some();
     let override_ms = if graphics { graphics_budget_override() } else { compute_budget_override() };
-    let budget = if skips_allowed(override_ms) {
-        live_budget(graphics, frame, first_frame, WAITING.load(Ordering::Relaxed), override_ms)
+    let waited = Duration::from_micros(WAITED_US.load(Ordering::Relaxed));
+    let left = if skips_allowed(override_ms) {
+        live_budget(graphics, frame, first_frame, WAITING.load(Ordering::Relaxed), override_ms).saturating_sub(waited)
     } else {
-        NO_SKIP_CAP
+        // When this frame's first wait began, whichever thread's it was.
+        static FIRST: Mutex<(u64, Option<Instant>)> = Mutex::new((u64::MAX, None));
+        let first = {
+            let mut first = FIRST.lock().unwrap_or_else(|e| e.into_inner());
+            if first.0 != frame {
+                *first = (frame, None);
+            }
+            *first.1.get_or_insert_with(Instant::now)
+        };
+        no_skip_left(frame, waited, first.elapsed())
     };
-    let left = budget.saturating_sub(Duration::from_micros(WAITED_US.load(Ordering::Relaxed)));
     if left.is_zero() {
         return;
     }
@@ -756,6 +787,26 @@ mod tests {
         assert!(matches!(cold.made.get(), Some(None)));
         assert!(matches!(warm.made.get(), Some(None)));
         assert!(shader.translated.get().is_none());
+    }
+
+    #[test]
+    fn a_live_frame_without_skips_stops_waiting_by_the_clock_not_by_the_threads_sum() {
+        let s = Duration::from_secs;
+        // Loading frames (< 300) keep the whole cap: passes drawn once wait.
+        assert_eq!(no_skip_left(299, s(0), s(60)), NO_SKIP_CAP);
+        assert_eq!(no_skip_left(299, s(100), s(60)), s(20));
+        // A live frame's first wait has the frame's limit, not the cap.
+        assert_eq!(no_skip_left(300, s(0), s(0)), NO_SKIP_FRAME);
+        // Five threads waiting side by side: 4 s by the clock is 20 s of the
+        // cap, and the frame still ends with the clock.
+        assert_eq!(no_skip_left(1371, s(20), s(4)), NO_SKIP_FRAME - s(4));
+        assert_eq!(no_skip_left(1371, s(50), NO_SKIP_FRAME), Duration::ZERO);
+        assert_eq!(no_skip_left(1371, s(1), NO_SKIP_FRAME + s(15)), Duration::ZERO);
+        // One thread that waited the cap alone has none left either way.
+        assert_eq!(no_skip_left(1371, NO_SKIP_CAP, s(1)), Duration::ZERO);
+        // The limit has to end a frame well before a frame of 24 s, the
+        // shortest stall that ended a title, whatever the thread count.
+        assert!(NO_SKIP_FRAME <= s(12));
     }
 
     #[test]
