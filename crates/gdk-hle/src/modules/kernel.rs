@@ -430,7 +430,7 @@ impl IdleClamp {
         #[cfg(windows)]
         if self == Self::Startup {
             static STARTUP: startup_priority::Startup =
-                startup_priority::Startup::new(|| gdk_gpu::queue::last_presented().0);
+                startup_priority::Startup::new(gdk_gpu::queue::last_presented);
             return STARTUP.set(thread, priority);
         }
         let priority = if self == Self::Always && priority == THREAD_PRIORITY_IDLE {
@@ -449,32 +449,92 @@ mod startup_priority {
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
     use windows_sys::Win32::Foundation::{
         CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, GetLastError, SetLastError,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
-    const STEADY_FRAMES: u64 = 60;
+    /// Minimum draws in a frame to treat it as rendered 3D gameplay rather than
+    /// a splash or loading screen.
+    pub(super) const WORLD_DRAWS: u64 = 100;
+    /// Distinct advancing world frames observed before releasing startup-boosted
+    /// workers (at 100 ms polling, 30 world samples is roughly 3 s of live
+    /// gameplay rendering).
+    pub(super) const STEADY_WORLD_SAMPLES: u32 = 30;
+    /// Fallback presented-frame cap for lightweight titles that never exceed
+    /// `WORLD_DRAWS` draws per frame (well past splash/loading, well before
+    /// late-session contention).
+    pub(super) const FALLBACK_FRAMES: u64 = 3_600;
 
-    pub(super) struct Startup {
-        frames: fn() -> u64,
-        watching: OnceLock<bool>,
-        released: AtomicBool,
-        clamped: Mutex<Vec<OwnedHandle>>,
+    #[derive(Default)]
+    pub(super) struct ReleaseGate {
+        last_frame: u64,
+        world_samples: u32,
     }
 
-    impl Startup {
-        pub(super) const fn new(frames: fn() -> u64) -> Self {
+    impl ReleaseGate {
+        pub(super) const fn new() -> Self {
             Self {
-                frames,
-                watching: OnceLock::new(),
-                released: AtomicBool::new(false),
-                clamped: Mutex::new(Vec::new()),
+                last_frame: 0,
+                world_samples: 0,
             }
         }
 
-        fn release(&self, clamped: &mut Vec<OwnedHandle>) {
-            for thread in clamped.drain(..) {
+        /// Observes `(frame, draws)` from `last_presented()` and returns true
+        /// once steady world rendering (or the fallback frame cap) is reached.
+        pub(super) fn observe(&mut self, frame: u64, draws: u64) -> bool {
+            if frame >= FALLBACK_FRAMES {
+                return true;
+            }
+            if frame > self.last_frame {
+                self.last_frame = frame;
+                if draws >= WORLD_DRAWS {
+                    self.world_samples += 1;
+                } else {
+                    self.world_samples = 0;
+                }
+            }
+            self.world_samples >= STEADY_WORLD_SAMPLES
+        }
+    }
+
+    struct State {
+        gate: ReleaseGate,
+        clamped: Vec<OwnedHandle>,
+    }
+
+    pub(super) struct Startup {
+        presented: fn() -> (u64, u64),
+        poll_interval: Duration,
+        watching: OnceLock<bool>,
+        released: AtomicBool,
+        state: Mutex<State>,
+    }
+
+    impl Startup {
+        pub(super) const fn new(presented: fn() -> (u64, u64)) -> Self {
+            Self::with_poll(presented, Duration::from_millis(100))
+        }
+
+        pub(super) const fn with_poll(
+            presented: fn() -> (u64, u64),
+            poll_interval: Duration,
+        ) -> Self {
+            Self {
+                presented,
+                poll_interval,
+                watching: OnceLock::new(),
+                released: AtomicBool::new(false),
+                state: Mutex::new(State {
+                    gate: ReleaseGate::new(),
+                    clamped: Vec::new(),
+                }),
+            }
+        }
+
+        fn release(&self, state: &mut State) {
+            for thread in state.clamped.drain(..) {
                 // A terminated thread needs no restoration. Dropping the owned
                 // handle releases our reference in either case.
                 host::set_thread_priority(thread.as_raw_handle(), THREAD_PRIORITY_IDLE);
@@ -482,21 +542,36 @@ mod startup_priority {
             self.released.store(true, Ordering::Release);
         }
 
+        fn check_release(&self, state: &mut State) -> bool {
+            if self.released.load(Ordering::Relaxed) {
+                return true;
+            }
+            let (frame, draws) = (self.presented)();
+            if state.gate.observe(frame, draws) {
+                self.release(state);
+                return true;
+            }
+            false
+        }
+
         fn start_watcher(&'static self) -> bool {
             *self.watching.get_or_init(|| {
-                // PresentX already publishes its count. Even if the title never
-                // sets another priority, release its workers and exit.
+                // PresentX publishes (frame, draws). Poll until the world is
+                // actively rendering so splash/loading screens stay boosted,
+                // then restore workers and exit even if no priority call recurs.
                 std::thread::Builder::new()
                     .name("startup priorities".into())
                     .spawn(move || {
                         while !self.released.load(Ordering::Acquire) {
-                            if (self.frames)() >= STEADY_FRAMES {
-                                self.release(
-                                    &mut self.clamped.lock().unwrap_or_else(|e| e.into_inner()),
-                                );
+                            let done = {
+                                let mut state =
+                                    self.state.lock().unwrap_or_else(|e| e.into_inner());
+                                self.check_release(&mut state)
+                            };
+                            if done {
                                 break;
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(100));
+                            std::thread::sleep(self.poll_interval);
                         }
                     })
                     .is_ok()
@@ -508,22 +583,19 @@ mod startup_priority {
                 return host::set_thread_priority(thread, priority);
             }
             // Only boost a thread if we can undo it. Start the watcher outside
-            // the lock, and only when there is an IDLE request before the cutoff.
+            // the lock, and only when there is an IDLE request before release.
             let boost = priority == THREAD_PRIORITY_IDLE
-                && (self.frames)() < STEADY_FRAMES
+                && (self.presented)().0 < FALLBACK_FRAMES
                 && self.start_watcher();
-            let mut clamped = self.clamped.lock().unwrap_or_else(|e| e.into_inner());
-            if (self.frames)() >= STEADY_FRAMES {
-                self.release(&mut clamped);
-            }
-            if self.released.load(Ordering::Relaxed) {
-                drop(clamped);
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if self.check_release(&mut state) {
+                drop(state);
                 return host::set_thread_priority(thread, priority);
             }
 
             // Compare kernel objects, including aliases with only set access.
             // A raw handle value or thread ID could be reused after it is closed.
-            let previous = clamped.iter().position(|h| {
+            let previous = state.clamped.iter().position(|h| {
                 // SAFETY: h is owned; the OS validates the caller's handle.
                 unsafe { CompareObjectHandles(h.as_raw_handle(), thread) != 0 }
             });
@@ -555,9 +627,9 @@ mod startup_priority {
                     SetLastError(error);
                 }
             } else if let Some(owned) = duplicate {
-                clamped.push(owned);
+                state.clamped.push(owned);
             } else if !boost && let Some(index) = previous {
-                clamped.swap_remove(index);
+                state.clamped.swap_remove(index);
             }
             result
         }
@@ -987,6 +1059,39 @@ mod tests {
 
     #[test]
     #[cfg(windows)]
+    fn release_gate_waits_for_steady_world_draws_past_loading_screens() {
+        let mut gate = startup_priority::ReleaseGate::new();
+        // A splash/loading screen presenting hundreds of low-draw frames must
+        // keep the startup clamp active.
+        for frame in 1..=500 {
+            assert!(!gate.observe(frame, 12));
+        }
+        // A brief burst of 3D frames followed by another loading screen resets
+        // the streak instead of releasing prematurely.
+        for frame in 501..=510 {
+            assert!(!gate.observe(frame, startup_priority::WORLD_DRAWS));
+        }
+        assert!(!gate.observe(511, 8));
+        // Repeated polls of a single frozen 3D frame must not advance the streak.
+        for _ in 0..(startup_priority::STEADY_WORLD_SAMPLES + 5) {
+            assert!(!gate.observe(512, startup_priority::WORLD_DRAWS + 50));
+        }
+        // Advancing through STEADY_WORLD_SAMPLES distinct world frames releases.
+        let mut released = false;
+        for step in 1..=startup_priority::STEADY_WORLD_SAMPLES {
+            released = gate.observe(512 + u64::from(step), startup_priority::WORLD_DRAWS);
+        }
+        assert!(released);
+
+        // Lightweight titles that never exceed WORLD_DRAWS still release at the
+        // fallback frame cap.
+        let mut low_draw = startup_priority::ReleaseGate::new();
+        assert!(!low_draw.observe(startup_priority::FALLBACK_FRAMES - 1, 4));
+        assert!(low_draw.observe(startup_priority::FALLBACK_FRAMES, 4));
+    }
+
+    #[test]
+    #[cfg(windows)]
     fn startup_restores_idle_workers_and_respects_newer_priorities_from_aliases() {
         use std::os::windows::io::AsRawHandle;
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -995,8 +1100,11 @@ mod tests {
         use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
 
         static FRAMES: AtomicU64 = AtomicU64::new(59);
-        static STARTUP: startup_priority::Startup =
-            startup_priority::Startup::new(|| FRAMES.load(Ordering::Acquire));
+        static DRAWS: AtomicU64 = AtomicU64::new(10);
+        static STARTUP: startup_priority::Startup = startup_priority::Startup::with_poll(
+            || (FRAMES.load(Ordering::Acquire), DRAWS.load(Ordering::Acquire)),
+            Duration::from_millis(5),
+        );
         let mut workers = Vec::new();
         for newer in [None, Some(0), Some(-1), Some(THREAD_PRIORITY_LOWEST)] {
             let (ready, started) = mpsc::channel();
@@ -1021,12 +1129,24 @@ mod tests {
             workers.push((worker, stop, newer.unwrap_or(THREAD_PRIORITY_IDLE)));
         }
 
-        // No further priority call wakes the watcher.
-        FRAMES.store(60, Ordering::Release);
+        // Loading-screen frames with low draw counts must keep workers boosted.
+        for frame in 60..=200 {
+            FRAMES.store(frame, Ordering::Release);
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        // SAFETY: workers[0] is still live.
+        assert_eq!(
+            unsafe { GetThreadPriority(workers[0].0.as_raw_handle()) },
+            THREAD_PRIORITY_LOWEST
+        );
+
+        // Steady world frames trigger the watcher without any priority call.
+        DRAWS.store(startup_priority::WORLD_DRAWS + 100, Ordering::Release);
         let deadline = Instant::now() + Duration::from_secs(5);
         // SAFETY: all workers stay live until their stop senders are dropped.
         while unsafe { GetThreadPriority(workers[0].0.as_raw_handle()) } != THREAD_PRIORITY_IDLE {
             assert!(Instant::now() < deadline, "startup worker still boosted");
+            FRAMES.fetch_add(1, Ordering::AcqRel);
             std::thread::sleep(Duration::from_millis(10));
         }
         for (worker, stop, expected) in workers {
