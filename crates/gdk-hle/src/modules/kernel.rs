@@ -386,43 +386,204 @@ pub extern "system" fn SuspendThread(thread: *mut c_void) -> u32 {
     host::suspend_thread(thread)
 }
 
-/// `SetThreadPriority`. Under Wine on macOS, `THREAD_PRIORITY_IDLE` maps to
-/// the background QoS class, which the scheduler throttles to almost no CPU
-/// while other work is running (shader compilers, battery power). Titles
-/// start loader and streaming workers at that priority and wait on them, so
-/// startup could stall for minutes. Under Wine it is raised to
-/// `THREAD_PRIORITY_LOWEST`, still below normal; `MACBOX_CLAMP_IDLE_PRIO=0`
-/// keeps the requested priority.
+/// Wine maps IDLE to background QoS on macOS. Keep startup workers schedulable
+/// until the title is presenting regularly, then honor their requested priority.
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
-    host::set_thread_priority(thread, effective_thread_priority(priority, clamp_idle_priority()))
+    static MODE: std::sync::OnceLock<IdleClamp> = std::sync::OnceLock::new();
+    MODE.get_or_init(|| {
+        IdleClamp::parse(
+            std::env::var("MACBOX_CLAMP_IDLE_PRIO").ok().as_deref(),
+            host::under_wine,
+        )
+    })
+    .set(thread, priority)
 }
 
 const THREAD_PRIORITY_IDLE: i32 = -15;
 const THREAD_PRIORITY_LOWEST: i32 = -2;
 
-/// The priority passed to the host: `THREAD_PRIORITY_IDLE` becomes
-/// `THREAD_PRIORITY_LOWEST` when `clamp_idle`, every other value is kept.
-fn effective_thread_priority(priority: i32, clamp_idle: bool) -> i32 {
-    if clamp_idle && priority == THREAD_PRIORITY_IDLE { THREAD_PRIORITY_LOWEST } else { priority }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IdleClamp {
+    Never,
+    Startup,
+    Always,
 }
 
-/// Whether idle priority is raised: under Wine unless
-/// `MACBOX_CLAMP_IDLE_PRIO` is `0`, `off` or `false` (any other value
-/// forces it on).
-fn clamp_idle_priority() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        parse_clamp_idle(std::env::var("MACBOX_CLAMP_IDLE_PRIO").ok().as_deref())
-            .unwrap_or_else(host::under_wine)
-    })
-}
-
-fn parse_clamp_idle(value: Option<&str>) -> Option<bool> {
-    let value = value?.trim();
-    if value.is_empty() {
-        return None;
+impl IdleClamp {
+    fn parse(value: Option<&str>, under_wine: impl FnOnce() -> bool) -> Self {
+        match value
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "0" | "off" | "false" | "no" => Self::Never,
+            "startup" => Self::Startup,
+            "" if !under_wine() => Self::Never,
+            "" => Self::Startup,
+            // Keep the historical opt-in for nonempty values.
+            _ => Self::Always,
+        }
     }
-    Some(!matches!(value.to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+
+    fn set(self, thread: *mut c_void, priority: i32) -> i32 {
+        #[cfg(windows)]
+        if self == Self::Startup {
+            static STARTUP: startup_priority::Startup =
+                startup_priority::Startup::new(|| gdk_gpu::queue::last_presented().0);
+            return STARTUP.set(thread, priority);
+        }
+        let priority = if self == Self::Always && priority == THREAD_PRIORITY_IDLE {
+            THREAD_PRIORITY_LOWEST
+        } else {
+            priority
+        };
+        host::set_thread_priority(thread, priority)
+    }
+}
+
+#[cfg(windows)]
+mod startup_priority {
+    use super::{THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST, host};
+    use std::ffi::c_void;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Foundation::{
+        CompareObjectHandles, DUPLICATE_SAME_ACCESS, DuplicateHandle, GetLastError, SetLastError,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    const STEADY_FRAMES: u64 = 60;
+
+    pub(super) struct Startup {
+        frames: fn() -> u64,
+        watching: OnceLock<bool>,
+        released: AtomicBool,
+        clamped: Mutex<Vec<OwnedHandle>>,
+    }
+
+    impl Startup {
+        pub(super) const fn new(frames: fn() -> u64) -> Self {
+            Self {
+                frames,
+                watching: OnceLock::new(),
+                released: AtomicBool::new(false),
+                clamped: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn release(&self, clamped: &mut Vec<OwnedHandle>) {
+            for thread in clamped.drain(..) {
+                // A terminated thread needs no restoration. Dropping the owned
+                // handle releases our reference in either case.
+                host::set_thread_priority(thread.as_raw_handle(), THREAD_PRIORITY_IDLE);
+            }
+            self.released.store(true, Ordering::Release);
+        }
+
+        fn start_watcher(&'static self) -> bool {
+            *self.watching.get_or_init(|| {
+                // PresentX already publishes its count. Even if the title never
+                // sets another priority, release its workers and exit.
+                std::thread::Builder::new()
+                    .name("startup priorities".into())
+                    .spawn(move || {
+                        while !self.released.load(Ordering::Acquire) {
+                            if (self.frames)() >= STEADY_FRAMES {
+                                self.release(
+                                    &mut self.clamped.lock().unwrap_or_else(|e| e.into_inner()),
+                                );
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                    })
+                    .is_ok()
+            })
+        }
+
+        pub(super) fn set(&'static self, thread: *mut c_void, priority: i32) -> i32 {
+            if self.released.load(Ordering::Acquire) {
+                return host::set_thread_priority(thread, priority);
+            }
+            // Only boost a thread if we can undo it. Start the watcher outside
+            // the lock, and only when there is an IDLE request before the cutoff.
+            let boost = priority == THREAD_PRIORITY_IDLE
+                && (self.frames)() < STEADY_FRAMES
+                && self.start_watcher();
+            let mut clamped = self.clamped.lock().unwrap_or_else(|e| e.into_inner());
+            if (self.frames)() >= STEADY_FRAMES {
+                self.release(&mut clamped);
+            }
+            if self.released.load(Ordering::Relaxed) {
+                drop(clamped);
+                return host::set_thread_priority(thread, priority);
+            }
+
+            // Compare kernel objects, including aliases with only set access.
+            // A raw handle value or thread ID could be reused after it is closed.
+            let previous = clamped.iter().position(|h| {
+                // SAFETY: h is owned; the OS validates the caller's handle.
+                unsafe { CompareObjectHandles(h.as_raw_handle(), thread) != 0 }
+            });
+            let duplicate = if boost && previous.is_none() {
+                let Some(owned) = duplicate_thread(thread) else {
+                    return host::set_thread_priority(thread, priority);
+                };
+                Some(owned)
+            } else {
+                None
+            };
+            let requested = if boost {
+                THREAD_PRIORITY_LOWEST
+            } else {
+                priority
+            };
+            // Set through the retained handle when taking ownership, so the boost
+            // and its later restoration always address the same kernel object.
+            let target = duplicate
+                .as_ref()
+                .map_or(thread, AsRawHandle::as_raw_handle);
+            let result = host::set_thread_priority(target, requested);
+            if result == 0 {
+                // CloseHandle during cleanup may change the caller's last error.
+                // SAFETY: these access only this thread's error slot.
+                unsafe {
+                    let error = GetLastError();
+                    drop(duplicate);
+                    SetLastError(error);
+                }
+            } else if let Some(owned) = duplicate {
+                clamped.push(owned);
+            } else if !boost && let Some(index) = previous {
+                clamped.swap_remove(index);
+            }
+            result
+        }
+    }
+
+    fn duplicate_thread(thread: *mut c_void) -> Option<OwnedHandle> {
+        let mut copy = std::ptr::null_mut();
+        // SAFETY: the OS validates the source. Duplicating in the calling thread
+        // also turns GetCurrentThread's pseudo-handle into a real handle.
+        unsafe {
+            let process = GetCurrentProcess();
+            if DuplicateHandle(
+                process,
+                thread,
+                process,
+                &mut copy,
+                0,
+                0,
+                DUPLICATE_SAME_ACCESS,
+            ) == 0
+            {
+                return None;
+            }
+            Some(OwnedHandle::from_raw_handle(copy))
+        }
+    }
 }
 
 /// The title's own `argc`/`argv`, set by `set_title_argv`: the host CRT's
@@ -692,9 +853,8 @@ mod host {
     }
 
     pub(super) fn set_thread_priority(thread: *mut c_void, priority: i32) -> i32 {
-        host!("kernel32.dll", "SetThreadPriority": extern "system" fn(*mut c_void, i32) -> i32)(
-            thread, priority,
-        )
+        // SAFETY: forward to the host import, which validates the thread handle.
+        unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
     }
 
     pub(super) fn under_wine() -> bool {
@@ -784,24 +944,100 @@ mod tests {
     use super::*;
 
     #[test]
-    fn idle_priority_is_raised_only_when_clamping() {
-        assert_eq!(effective_thread_priority(THREAD_PRIORITY_IDLE, true), THREAD_PRIORITY_LOWEST);
-        assert_eq!(effective_thread_priority(THREAD_PRIORITY_IDLE, false), THREAD_PRIORITY_IDLE);
-        for p in [-2, -1, 0, 1, 2, 15] {
-            assert_eq!(effective_thread_priority(p, true), p);
-            assert_eq!(effective_thread_priority(p, false), p);
+    fn clamp_switch_selects_startup_by_default_only_under_wine() {
+        for value in [None, Some("")] {
+            assert_eq!(IdleClamp::parse(value, || true), IdleClamp::Startup);
+            assert_eq!(IdleClamp::parse(value, || false), IdleClamp::Never);
         }
+        for value in ["0", "off", "FALSE", "no"] {
+            assert_eq!(IdleClamp::parse(Some(value), || true), IdleClamp::Never);
+        }
+        for value in ["1", "on", "true"] {
+            assert_eq!(IdleClamp::parse(Some(value), || false), IdleClamp::Always);
+        }
+        assert_eq!(
+            IdleClamp::parse(Some(" Startup "), || false),
+            IdleClamp::Startup
+        );
     }
 
     #[test]
-    fn clamp_switch_parses() {
-        assert_eq!(parse_clamp_idle(None), None);
-        assert_eq!(parse_clamp_idle(Some("")), None);
-        for off in ["0", "off", "FALSE", "no"] {
-            assert_eq!(parse_clamp_idle(Some(off)), Some(false), "{off}");
+    #[cfg(windows)]
+    fn explicit_modes_apply_the_requested_host_priorities() {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        std::thread::spawn(|| {
+            // SAFETY: the pseudo-handle is used by the current thread.
+            let thread = unsafe { GetCurrentThread() };
+            for (value, expected_idle) in
+                [("1", THREAD_PRIORITY_LOWEST), ("0", THREAD_PRIORITY_IDLE)]
+            {
+                let mode = IdleClamp::parse(Some(value), || true);
+                for (requested, expected) in
+                    [(THREAD_PRIORITY_IDLE, expected_idle), (-1, -1), (0, 0)]
+                {
+                    assert_ne!(mode.set(thread, requested), 0);
+                    // SAFETY: thread is the current thread.
+                    assert_eq!(unsafe { GetThreadPriority(thread) }, expected);
+                }
+            }
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn startup_restores_idle_workers_and_respects_newer_priorities_from_aliases() {
+        use std::os::windows::io::AsRawHandle;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+
+        static FRAMES: AtomicU64 = AtomicU64::new(59);
+        static STARTUP: startup_priority::Startup =
+            startup_priority::Startup::new(|| FRAMES.load(Ordering::Acquire));
+        let mut workers = Vec::new();
+        for newer in [None, Some(0), Some(-1), Some(THREAD_PRIORITY_LOWEST)] {
+            let (ready, started) = mpsc::channel();
+            let (stop, wait) = mpsc::channel::<()>();
+            let worker = std::thread::spawn(move || {
+                // SAFETY: this pseudo-handle refers to the calling worker.
+                let current = unsafe { GetCurrentThread() };
+                assert_ne!(STARTUP.set(current, THREAD_PRIORITY_IDLE), 0);
+                ready.send(()).unwrap();
+                let _ = wait.recv();
+            });
+            started.recv().unwrap();
+            let handle = worker.as_raw_handle();
+            // SAFETY: worker owns this live thread handle.
+            assert_eq!(unsafe { GetThreadPriority(handle) }, THREAD_PRIORITY_LOWEST);
+            if let Some(newer) = newer {
+                assert_ne!(STARTUP.set(handle, newer), 0);
+            } else {
+                // A rejected priority change must keep the pending IDLE request.
+                assert_eq!(STARTUP.set(handle, 42), 0);
+            }
+            workers.push((worker, stop, newer.unwrap_or(THREAD_PRIORITY_IDLE)));
         }
-        for on in ["1", "on", "true"] {
-            assert_eq!(parse_clamp_idle(Some(on)), Some(true), "{on}");
+
+        // No further priority call wakes the watcher.
+        FRAMES.store(60, Ordering::Release);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // SAFETY: all workers stay live until their stop senders are dropped.
+        while unsafe { GetThreadPriority(workers[0].0.as_raw_handle()) } != THREAD_PRIORITY_IDLE {
+            assert!(Instant::now() < deadline, "startup worker still boosted");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        for (worker, stop, expected) in workers {
+            let handle = worker.as_raw_handle();
+            // SAFETY: worker owns this live thread handle.
+            assert_eq!(unsafe { GetThreadPriority(handle) }, expected);
+            assert_ne!(STARTUP.set(handle, THREAD_PRIORITY_IDLE), 0);
+            // SAFETY: worker owns this live thread handle.
+            assert_eq!(unsafe { GetThreadPriority(handle) }, THREAD_PRIORITY_IDLE);
+            drop(stop);
+            worker.join().unwrap();
         }
     }
 
