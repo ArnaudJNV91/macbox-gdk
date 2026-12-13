@@ -152,7 +152,56 @@ static ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 #[global_allocator]
 static ALLOC: gdk_gpu::Counting<mimalloc::MiMalloc> = gdk_gpu::Counting(mimalloc::MiMalloc);
 
+/// Starts mimalloc. Its own start is a TLS callback placed with MSVC-only
+/// pragmas (`.CRT$XLB`), which this clang gnullvm build ignores, so it
+/// never runs and mimalloc counts as still loading for good: it then makes
+/// no arenas and takes every 64 KiB and 512 KiB page straight from the OS,
+/// never giving one back, which grew the process by gigabytes an hour.
+#[cfg(all(windows, target_env = "gnu", target_abi = "llvm"))]
+fn start_mimalloc() {
+    unsafe extern "C" {
+        fn _mi_preloading() -> bool;
+        fn _mi_auto_process_init();
+    }
+    // SAFETY: mimalloc's own start, on the main thread before any other
+    // thread of ours, as its process-attach callback would have run it.
+    unsafe {
+        if _mi_preloading() {
+            _mi_auto_process_init();
+        }
+    }
+}
+
+/// Tells mimalloc of each thread's end, which its own callback (in the
+/// same MSVC-only section as its start) never does in this build. A
+/// thread mimalloc never hears end keeps its partly used pages for good:
+/// the blocks other threads free there later are never used again, and
+/// short-lived threads left gigabytes an hour that way while the live heap
+/// stayed flat. `XLY` sorts after std's `XLB` callback, so Rust's
+/// thread-local destructors have freed theirs first.
+#[cfg(all(windows, target_env = "gnu", target_abi = "llvm"))]
+#[used]
+#[unsafe(link_section = ".CRT$XLY")]
+static MIMALLOC_THREAD_DONE: unsafe extern "system" fn(*mut std::ffi::c_void, u32, *mut std::ffi::c_void) =
+    mimalloc_thread_done;
+
+#[cfg(all(windows, target_env = "gnu", target_abi = "llvm"))]
+unsafe extern "system" fn mimalloc_thread_done(_: *mut std::ffi::c_void, reason: u32, _: *mut std::ffi::c_void) {
+    const DLL_THREAD_DETACH: u32 = 3;
+    unsafe extern "C" {
+        fn mi_thread_done();
+    }
+    if reason == DLL_THREAD_DETACH {
+        // SAFETY: mimalloc's own end of thread, on the ending thread, as
+        // its callback would run it; a thread that never allocated has
+        // nothing to hand back.
+        unsafe { mi_thread_done() };
+    }
+}
+
 fn main() -> Result<()> {
+    #[cfg(all(windows, target_env = "gnu", target_abi = "llvm"))]
+    start_mimalloc();
     gdk_core::logging::init("info");
     // The audio recorder `run` starts for `MACBOX_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -373,5 +422,105 @@ mod tests {
         };
         let err = check_policy(&cfg).unwrap_err();
         assert!(err.to_string().contains("1 configured path"), "{err}");
+    }
+}
+
+#[cfg(all(test, windows, target_env = "gnu", target_abi = "llvm"))]
+mod mimalloc_start_tests {
+    unsafe extern "C" {
+        fn _mi_preloading() -> bool;
+        fn mi_process_info(
+            elapsed: *mut usize,
+            user: *mut usize,
+            system: *mut usize,
+            rss: *mut usize,
+            peak_rss: *mut usize,
+            commit: *mut usize,
+            peak_commit: *mut usize,
+            faults: *mut usize,
+        );
+    }
+
+    fn committed() -> usize {
+        let mut v = [0usize; 8];
+        let [a, b, c, d, e, f, g, h] = &mut v;
+        // SAFETY: mimalloc fills the eight counters.
+        unsafe { mi_process_info(a, b, c, d, e, f, g, h) };
+        v[5]
+    }
+
+    /// Rounds of many small and medium blocks, made and freed on fresh
+    /// threads.
+    fn churn() {
+        for _ in 0..40 {
+            std::thread::spawn(|| {
+                let blocks: Vec<Vec<u8>> = (0..2000).map(|i| vec![1u8; 64 + (i % 7) * 4000]).collect();
+                std::hint::black_box(&blocks);
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    /// The loader never starts mimalloc in this build; once we start it,
+    /// freed pages are used again, so churn no longer grows its memory.
+    /// One test, as both need mimalloc started and the first checks that
+    /// nothing started it before.
+    #[test]
+    fn started_mimalloc_reuses_freed_pages() {
+        // SAFETY: reads mimalloc's own flag.
+        assert!(unsafe { _mi_preloading() }, "the loader started mimalloc after all");
+        super::start_mimalloc();
+        // SAFETY: as above.
+        assert!(!unsafe { _mi_preloading() });
+        churn();
+        let after_first = committed();
+        churn();
+        churn();
+        let grew = committed().saturating_sub(after_first);
+        assert!(grew < 64 << 20, "churn grew committed memory by {} MiB", grew >> 20);
+        ended_threads_give_their_pages_back();
+    }
+
+    /// One round: a thread makes blocks of many sizes, hands them to a
+    /// thread that lives on, and ends; the blocks are freed only after it
+    /// is gone.
+    fn exit_round(keeper: &std::sync::mpsc::Sender<Vec<Vec<u8>>>) {
+        let keeper = keeper.clone();
+        std::thread::spawn(move || {
+            let mut blocks: Vec<Vec<u8>> = (0..3000).map(|i| vec![2u8; 64 + (i % 9) * 900]).collect();
+            blocks.extend((1..=120).map(|i| vec![3u8; i * 40]));
+            keeper.send(blocks).unwrap();
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// Blocks outliving the thread that made them, a few of many sizes
+    /// among them, are freed elsewhere after it ends. Unless mimalloc hears
+    /// of the thread's end its partly used pages stay its own for good: 1500
+    /// rounds held about 7 GiB.
+    fn ended_threads_give_their_pages_back() {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<Vec<u8>>>();
+        let (freed_tx, freed_rx) = std::sync::mpsc::channel::<()>();
+        let freer = std::thread::spawn(move || {
+            for blocks in rx {
+                drop(blocks);
+                freed_tx.send(()).unwrap();
+            }
+        });
+        for _ in 0..20 {
+            exit_round(&tx);
+            freed_rx.recv().unwrap();
+        }
+        let before = committed();
+        for _ in 0..1500 {
+            exit_round(&tx);
+            freed_rx.recv().unwrap();
+        }
+        let grew = committed().saturating_sub(before);
+        drop(tx);
+        freer.join().unwrap();
+        assert!(grew < 64 << 20, "rounds of ended threads grew committed memory by {} MiB", grew >> 20);
     }
 }
