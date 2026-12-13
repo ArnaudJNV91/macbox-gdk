@@ -1933,6 +1933,81 @@ fn title_memory_is_read_and_written_through_the_page_table() {
     m.release(pipeline.handle);
 }
 
+/// A shader that follows an address into a physical section nothing of ours
+/// looked up reads what the title wrote there, not the zeros Metal gives for
+/// memory outside the residency set.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn a_lazy_section_is_read_through_the_page_table() {
+    use gdk_shader::emit::root::{Param, ParamKind, RootLayout, Visibility, with_root_signature};
+    let name = "a_lazy_section_is_read_through_the_page_table";
+    let Some(m) = bridge(name) else { return };
+    if !crate::watch::wine_darwin() {
+        println!("SKIPPED {name}: requires macOS Wine");
+        return;
+    }
+    let layout = RootLayout {
+        params: vec![
+            Param { kind: ParamKind::Constants { dwords: 4 }, register: 0, space: 0, visibility: Visibility::All },
+            Param { kind: ParamKind::Srv, register: 0, space: 2, visibility: Visibility::All },
+        ],
+        samplers: Vec::new(),
+        flags: RootLayout::flags_for(true),
+    };
+    let container = with_root_signature(PAGES, &layout.serialize()).expect("container");
+    let pipeline = match m.compute_pipeline(&container, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("pipeline: {e}"),
+    };
+    const PAGE: usize = 64 << 10;
+    // The view's two pages come from two sections; a spare page around them.
+    let view = Memory::new(4 * PAGE);
+    let base = view.at as usize + PAGE;
+    let sections = [(); 2].map(|()| crate::alias::MetalPhysicalHeap::new(PAGE).expect("MetalPhysicalHeap"));
+    for (k, section) in sections.iter().enumerate() {
+        // SAFETY: our committed view, the section outlives it.
+        assert!(unsafe { section.alias_view(base + k * PAGE, 0, PAGE) }, "alias_view page {k}");
+        let (handle, offset, gpu) = section.slice(0);
+        memory::wrap_slice(base + k * PAGE, PAGE, handle, offset, gpu);
+    }
+    for (k, w) in view.words()[PAGE / 4..3 * PAGE / 4].iter_mut().enumerate() {
+        *w = 1000 + k as u32;
+    }
+    let written = Memory::new(PAGE);
+    memory::wrap(written.at as usize, written.len);
+    pages::name_buffer(written.at as u64, written.len as u64);
+    let heap = crate::descriptor::metal::MetalHeap::new(false, 8).expect("a view heap twin");
+    let (table, _) = heap.memory().expect("the twin's page table");
+    // The address a draw uses is in the first page only.
+    pages::name_holding(base as u64, 4);
+    let from = (base + PAGE) as u64;
+    let to = written.at as u64;
+    let mut arguments = Vec::new();
+    for v in [from as u32, (from >> 32) as u32, to as u32, (to >> 32) as u32] {
+        arguments.extend(v.to_le_bytes());
+    }
+    arguments.extend(table.to_le_bytes());
+    let mut s = Stream::default();
+    s.dispatch(pipeline.handle, pipeline.threads, (heap.handle(), 0), &arguments, [1, 1, 1]);
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "the GPU did not finish");
+    let got: Vec<u32> = written.words()[..64].to_vec();
+
+    memory::unwrap(base, 2 * PAGE);
+    memory::unwrap(written.at as usize, 0);
+    pages::buffer_released(written.at as u64, written.len as u64);
+    drop(heap);
+    m.release(pipeline.handle);
+    assert_eq!(m.errors(), 0, "a command buffer ended in an error");
+    // The shader writes each dword it read plus one.
+    let want: Vec<u32> = (0..64).map(|i| 1000 + (PAGE / 4) as u32 + i + 1).collect();
+    assert_eq!(got, want, "the second section read through the table");
+}
+
 #[cfg(macbox_dxc_metal)]
 const COUNT: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-count.dxil"));
 
