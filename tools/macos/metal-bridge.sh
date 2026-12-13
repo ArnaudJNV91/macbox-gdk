@@ -2691,7 +2691,7 @@ static uint8_t hud_char_code(char ch)
     }
 }
 
-// Sample host CPU %, process RAM MiB, system memory used % (of wire_limit),
+// Sample host CPU %, process RAM MiB, system memory used % (of hw.memsize),
 // and Apple Silicon GPU % off the present thread at a 500 ms cadence so
 // fill_fps_hud() only performs relaxed atomic loads and adds zero jitter.
 static _Atomic int hud_cpu_pct = -1;
@@ -2768,10 +2768,7 @@ static void hud_maybe_refresh_sys_metrics(u64 now)
             lim_checked = 1;
             u64 lim_bytes = 0;
             size_t sz = sizeof(lim_bytes);
-            if (sysctlbyname("vm.global_user_wire_limit", &lim_bytes, &sz, NULL, 0) != 0 || lim_bytes == 0) {
-                sz = sizeof(lim_bytes);
-                if (sysctlbyname("hw.memsize", &lim_bytes, &sz, NULL, 0) != 0) lim_bytes = 0;
-            }
+            if (sysctlbyname("hw.memsize", &lim_bytes, &sz, NULL, 0) != 0) lim_bytes = 0;
             cached_lim_bytes = lim_bytes;
             vm_size_t hpg = 0;
             if (host_page_size(host_port, &hpg) == KERN_SUCCESS && hpg > 0) {
@@ -2792,7 +2789,7 @@ static void hud_maybe_refresh_sys_metrics(u64 now)
                     * cached_page_bytes;
                 int pct = (int)(100.0 * (double)sys_used / (double)cached_lim_bytes + 0.5);
                 if (pct < 0) pct = 0;
-                if (pct > 999) pct = 999;
+                if (pct > 100) pct = 100;
                 atomic_store_explicit(&hud_sys_pct, pct, memory_order_relaxed);
             }
         }
