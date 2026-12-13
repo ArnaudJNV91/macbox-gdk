@@ -4441,7 +4441,8 @@ static NTSTATUS present(void *p)
                         int ui_mode = fg_snap_auto ? fg_ui_mode() : 1;
                         int fg_alt = -1;
                         int cur_kind = ui_mode == 0 ? fg_preui_pick(asrc, &fg_alt) : 0;
-                        prev_matches = prev_matches && fg_prev_kind == cur_kind;
+                        prev_matches = prev_matches && fg_prev_kind == cur_kind
+                            && fg_ui_can_interpolate(ui_mode, cur_kind);
                         if (prev_matches) {
                             int slot = (int)(fg_async_seq & 1ull);
                             NSMutableArray *fg_retain = [NSMutableArray new];
@@ -4585,8 +4586,9 @@ static NTSTATUS present(void *p)
                                 fg_need_reset = 0;
                                 // The interpolated pre-UI image with the real frame's UI.
                                 id<MTLTexture> shown_c = out_c;
-                                if (cur_kind && fg_ui_composite(cb_interp, out_c, fin_c, comp_c))
-                                    shown_c = comp_c;
+                                // An uncomposited pre-UI image would blink the HUD off.
+                                if (cur_kind)
+                                    shown_c = fg_ui_composite(cb_interp, out_c, fin_c, comp_c) ? comp_c : fin_c;
 
                                 u64 fg_seq = ++fg_interp_count;
                                 if (fg_seq == 1) {
@@ -4769,7 +4771,7 @@ static NTSTATUS present(void *p)
                             && fg_prev_fmt == (u64)src.pixelFormat
                             && (fg_prev_usage & (u64)col_u) == (u64)col_u
                             && fg_prev_kind == cur_kind;
-                        if (!prev_matches || !drawable_interp) {
+                        if (!prev_matches || !drawable_interp || !fg_ui_can_interpolate(ui_mode, cur_kind)) {
                             if (prev_matches && fg_snap_auto && atomic_load_explicit(&fg_snap_cal, memory_order_relaxed)) {
                                 fg_cal_cur = cur_src;
                                 fg_cal_prev = fg_prev_color;
@@ -4883,8 +4885,8 @@ static NTSTATUS present(void *p)
                                     id<MTLTexture> comp_c = mfx_ensure_private_tex(
                                         &fg_comp_ring[0], &fg_comp_w[0], &fg_comp_h[0], &fg_comp_fmt[0], &fg_comp_usage[0],
                                         out_w, out_h, src.pixelFormat, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, fg_retain);
-                                    if (comp_c && fg_ui_composite(cb_interp, out_c, src, comp_c))
-                                        shown_c = comp_c;
+                                    // Keep the full real frame when mask/composite setup fails.
+                                    shown_c = comp_c && fg_ui_composite(cb_interp, out_c, src, comp_c) ? comp_c : src;
                                 }
 
                                 u64 fg_seq = ++fg_interp_count;
