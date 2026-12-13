@@ -12,6 +12,8 @@ use super::*;
 #[cfg(macbox_dxc_metal)]
 mod gpu_produced_indirect;
 mod heap_defer_tests;
+#[cfg(macbox_dxc_metal)]
+mod render_pass_sync;
 
 fn bridge(test: &str) -> Option<&'static Metal> {
     let m = metal();
