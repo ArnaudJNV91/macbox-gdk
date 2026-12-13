@@ -848,7 +848,7 @@ impl MetalHeap {
         };
         if !same_shadow {
             if let Some(s) = new_shadow
-                && shadow_gpu_sync_enabled()
+                && shadow_tracking_enabled()
             {
                 live_shadow_add(s);
             }
@@ -3705,6 +3705,9 @@ pub(crate) struct ShadowSyncInfo {
     /// activation in `live_shadow_add`) and drained by `metal::queue::pump`
     /// before segments that read formatted/typed buffers.
     dirty: std::sync::atomic::AtomicBool,
+    /// Frame of the last refresh handed out by [`take_dirty_shadow_typed`]
+    /// (`u64::MAX` until the first one); drives the once-per-frame refresh.
+    synced_frame: AtomicU64,
 }
 
 pub(crate) struct TypedView {
@@ -3724,8 +3727,30 @@ static LIVE_SHADOW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::At
 static LIVE_BUF_UAV_RANGES: RwLock<Option<HashMap<(u64, u64), u32>>> = RwLock::new(None);
 static LIVE_BUF_UAV_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// How shadowed typed-buffer SRVs follow GPU writes to their source memory.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ShadowSync {
+    /// Filled once on the CPU when made, never refreshed.
+    Off,
+    /// Each live shadow is refreshed on the GPU at most once per frame, before
+    /// the first segment of the frame that reads typed buffers (default).
+    Frame,
+    /// Write-tracked refresh: every tracked GPU write re-dirties the shadows it
+    /// overlaps, also within a frame.
+    Writes,
+}
+
+fn parse_shadow_sync_mode(v: Option<&str>) -> ShadowSync {
+    match v.map(str::trim) {
+        Some("0" | "false" | "off" | "no" | "FALSE" | "OFF" | "NO") => ShadowSync::Off,
+        Some("1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES") => ShadowSync::Writes,
+        _ => ShadowSync::Frame,
+    }
+}
+
+#[cfg(test)]
 fn parse_shadow_gpu_sync_env(v: Option<&str>) -> bool {
-    v.is_some_and(|s| matches!(s.trim(), "1" | "true" | "on" | "yes" | "TRUE" | "ON" | "YES"))
+    parse_shadow_sync_mode(v) == ShadowSync::Writes
 }
 
 #[cfg(test)]
@@ -3755,18 +3780,51 @@ pub(crate) fn disable_shadow_gpu_sync_for_test() -> TestShadowGpuSyncGuard {
     TestShadowGpuSyncGuard { prev }
 }
 
-/// GPU refresh for shadowed typed-buffer SRVs (`MACBOX_METAL_SHADOW_GPU_SYNC=1`,
-/// opt-in; default OFF keeps initial CPU-only fill with zero runtime overhead).
+#[cfg(test)]
+pub(crate) fn frame_shadow_sync_for_test() -> TestShadowGpuSyncGuard {
+    let prev = TEST_SHADOW_GPU_SYNC.swap(3, Ordering::AcqRel);
+    TestShadowGpuSyncGuard { prev }
+}
+
+/// GPU refresh mode for shadowed typed-buffer SRVs, from
+/// `MACBOX_METAL_SHADOW_GPU_SYNC`: unset = once per frame, `1` = write-tracked,
+/// `0` = initial CPU fill only.
 #[inline]
-pub(crate) fn shadow_gpu_sync_enabled() -> bool {
+pub(crate) fn shadow_sync_mode() -> ShadowSync {
     #[cfg(test)]
     match TEST_SHADOW_GPU_SYNC.load(Ordering::Acquire) {
-        1 => return false,
-        2 => return true,
+        1 => return ShadowSync::Off,
+        2 => return ShadowSync::Writes,
+        3 => return ShadowSync::Frame,
         _ => {}
     }
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| parse_shadow_gpu_sync_env(std::env::var("MACBOX_METAL_SHADOW_GPU_SYNC").ok().as_deref()))
+    static MODE: std::sync::OnceLock<ShadowSync> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| parse_shadow_sync_mode(std::env::var("MACBOX_METAL_SHADOW_GPU_SYNC").ok().as_deref()))
+}
+
+/// Write-tracked GPU refresh (`MACBOX_METAL_SHADOW_GPU_SYNC=1`): gates all
+/// per-write bookkeeping in the recorder and the descriptor heaps.
+#[inline]
+pub(crate) fn shadow_gpu_sync_enabled() -> bool {
+    shadow_sync_mode() == ShadowSync::Writes
+}
+
+/// True when live shadowed typed SRVs are tracked for any kind of GPU refresh.
+#[inline]
+fn shadow_tracking_enabled() -> bool {
+    shadow_sync_mode() != ShadowSync::Off
+}
+
+/// Set whenever a shadow's dirty bit is raised, so the once-per-frame mode can
+/// skip the live-shadow walk for every later typed-reading segment of a frame.
+static SHADOW_ANY_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Frame of the last once-per-frame sweep (`u64::MAX` before the first).
+static SHADOW_SWEPT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+
+#[inline]
+fn shadow_mark_dirty(sh: &ShadowSyncInfo) {
+    sh.dirty.store(true, Ordering::Release);
+    SHADOW_ANY_DIRTY.store(true, Ordering::Release);
 }
 
 fn live_shadow_add(tv: Arc<TypedView>) {
@@ -3778,7 +3836,7 @@ fn live_shadow_add(tv: Arc<TypedView>) {
         *count = count.saturating_add(1);
     } else {
         // Writes while no slot referenced this cached shadow were not tracked.
-        sh.dirty.store(true, Ordering::Release);
+        shadow_mark_dirty(sh);
         map.insert(id, (tv, 1));
         LIVE_SHADOW_COUNT.fetch_add(1, Ordering::Release);
     }
@@ -3869,11 +3927,11 @@ fn live_typed_range_sub(va: u64, len: u64, view_handle: Handle, shadow_buf_handl
     }
 }
 
-/// Fast lock-free check: true if GPU shadow sync is enabled and at least one
+/// Fast lock-free check: true if GPU shadow refresh is enabled and at least one
 /// shadowed typed SRV is currently live in any descriptor heap slot.
 #[inline]
 pub(crate) fn has_live_shadow_typed() -> bool {
-    shadow_gpu_sync_enabled() && LIVE_SHADOW_COUNT.load(Ordering::Acquire) > 0
+    shadow_tracking_enabled() && LIVE_SHADOW_COUNT.load(Ordering::Acquire) > 0
 }
 
 /// Marks live shadowed typed SRVs whose source address overlaps `[va, va + len)` dirty.
@@ -3899,7 +3957,7 @@ pub(crate) fn mark_shadows_dirty_ranges_except(ranges: &[(u64, u64)], synced_cle
             }
             let se = sh.address.saturating_add(sh.src_bytes);
             if ranges.iter().any(|&(a, b)| sh.address < b && a < se) {
-                sh.dirty.store(true, Ordering::Release);
+                shadow_mark_dirty(sh);
             }
         }
     }
@@ -3927,7 +3985,7 @@ pub(crate) fn mark_shadows_dirty_uav_except(synced_clean: &[u64]) {
             }
             let se = sh.address.saturating_add(sh.src_bytes);
             if uav_map.keys().any(|&(ua, ul)| sh.address < ua.saturating_add(ul) && ua < se) {
-                sh.dirty.store(true, Ordering::Release);
+                shadow_mark_dirty(sh);
             }
         }
     }
@@ -3951,7 +4009,7 @@ pub(crate) fn mark_shadows_dirty_all_except(synced_clean: &[u64]) {
             if synced_clean.contains(&sh.id) {
                 continue;
             }
-            sh.dirty.store(true, Ordering::Release);
+            shadow_mark_dirty(sh);
         }
     }
 }
@@ -3986,18 +4044,31 @@ pub(crate) fn collect_matching_live_shadows(all: bool, uav: bool, ranges: &[(u64
 }
 
 /// Atomically collects and clears the dirty bit on all currently dirty live
-/// shadowed typed SRVs in GPU submission order (`metal::queue::pump`).
+/// shadowed typed SRVs in GPU submission order (`metal::queue::pump`). In the
+/// once-per-frame mode every live shadow not yet handed out in the current
+/// frame is due as well, so GPU writes to its source reach the copy with at
+/// most one frame of delay and each copy is refreshed at most once per frame
+/// (plus explicit dirty marks).
 pub(crate) fn take_dirty_shadow_typed() -> Vec<Arc<TypedView>> {
     if !has_live_shadow_typed() {
         return Vec::new();
+    }
+    let frame = (shadow_sync_mode() == ShadowSync::Frame).then(crate::frame::current);
+    if let Some(f) = frame {
+        let swept = SHADOW_SWEPT_FRAME.swap(f, Ordering::AcqRel) == f;
+        let any_dirty = SHADOW_ANY_DIRTY.swap(false, Ordering::AcqRel);
+        if swept && !any_dirty {
+            return Vec::new();
+        }
     }
     let guard = LIVE_SHADOWS.read().unwrap_or_else(|e| e.into_inner());
     let Some(map) = guard.as_ref() else { return Vec::new() };
     let mut out = Vec::new();
     for (tv, _) in map.values() {
-        if let Some(sh) = tv.shadow.as_ref()
-            && sh.dirty.swap(false, Ordering::AcqRel)
-        {
+        let Some(sh) = tv.shadow.as_ref() else { continue };
+        let dirty = sh.dirty.swap(false, Ordering::AcqRel);
+        let due = frame.is_some_and(|f| sh.synced_frame.swap(f, Ordering::AcqRel) != f);
+        if dirty || due {
             out.push(Arc::clone(tv));
         }
     }
@@ -4043,6 +4114,7 @@ pub(crate) fn test_live_shadow(address: u64, dst_buf: Handle) -> Arc<TypedView> 
             count: 64,
             widen_w: None,
             dirty: std::sync::atomic::AtomicBool::new(false),
+            synced_frame: AtomicU64::new(u64::MAX),
         }),
     });
     live_shadow_add(Arc::clone(&tv));
@@ -4221,6 +4293,7 @@ fn shadow_typed_view(
         count: if widen_w.is_some() { texels } else { src_bytes },
         widen_w,
         dirty: std::sync::atomic::AtomicBool::new(false),
+        synced_frame: AtomicU64::new(u64::MAX),
     });
     let tv = Arc::new(TypedView {
         view_handle: v.handle,
@@ -6008,6 +6081,99 @@ mod tests {
         assert_eq!(got, vec![0x5a; 64], "the rebound shadow must contain the GPU write");
     }
 
+    /// Default mode: a GPU write to the source made after the first fill, with
+    /// no write tracking at all, reaches the copy on the next frame's refresh,
+    /// and a live copy is handed out at most once per frame.
+    #[test]
+    fn frame_refresh_carries_gpu_write_into_filled_shadow() {
+        let _sync_guard = frame_shadow_sync_for_test();
+        let Some(m) = crate::metal::metal() else { panic!("Metal bridge required") };
+        let errors_before = m.errors();
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 1 << 16, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(at, 0);
+        crate::metal::memory::wrap(at as usize, 1 << 16);
+        pages::name_buffer(at, 1 << 16);
+        let mut desc = [0u32; 10];
+        (desc[0], desc[1], desc[4], desc[6]) = (42, 1, 1, 16);
+        let mut meta = SlotMeta::default();
+        let entry = buffer_view(at, 1 << 16, Some(&desc), false, &mut meta);
+        assert_ne!(entry.view, 0);
+        let tv = meta.typed_view.take().expect("typed view");
+        let sh = tv.shadow.as_ref().expect("unaligned buffer uses shadow");
+        let heap = MetalHeap::new(false, 8).expect("heap");
+        heap.set_typed_slot(0, Some(Arc::clone(&tv)));
+        let first = take_dirty_shadow_typed();
+        assert!(first.iter().any(|v| Arc::ptr_eq(v, &tv)), "a newly bound shadow is due");
+        drop(first);
+        assert!(
+            !take_dirty_shadow_typed().iter().any(|v| Arc::ptr_eq(v, &tv)),
+            "at most one refresh per frame"
+        );
+        // The GPU writes the source after the copy was filled; nothing marks it dirty.
+        let place = crate::metal::memory::translate(at + 4, 64).expect("source");
+        let mut write = crate::metal::Stream::default();
+        write.fill(place.handle, place.offset, 64, 0x5a);
+        let serial = m.submit(&mut write).expect("submit write");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        assert!(
+            !take_dirty_shadow_typed().iter().any(|v| Arc::ptr_eq(v, &tv)),
+            "still the same frame"
+        );
+        let off = disable_shadow_gpu_sync_for_test();
+        crate::frame::advance_for_test();
+        assert!(take_dirty_shadow_typed().is_empty(), "no refresh with the sync turned off");
+        drop(off);
+        let due = take_dirty_shadow_typed();
+        let out = m.new_buffer(1 << 16).expect("output");
+        let mut read = crate::metal::Stream::default();
+        let mut synced = 0;
+        for view in &due {
+            if Arc::ptr_eq(view, &tv)
+                && let Some(shadow) = view.shadow.as_ref()
+            {
+                read.shadow_sync(
+                    (place.handle, place.offset),
+                    0,
+                    0,
+                    shadow.dst_buf,
+                    shadow.dst_offset,
+                    shadow.count,
+                    shadow.widen_w,
+                );
+                synced += 1;
+            }
+        }
+        read.barrier();
+        read.copy((sh.dst_buf, sh.dst_offset), (out.handle, 0), 64);
+        let serial = m.submit(&mut read).expect("submit read");
+        assert!(m.wait(serial, std::time::Duration::from_secs(5)) >= serial);
+        // SAFETY: `out.cpu` is a 64 KiB shared Metal buffer finished by the wait above.
+        let got = unsafe { std::slice::from_raw_parts(out.cpu as *const u8, 64) }.to_vec();
+        let errors_after = m.errors();
+        drop(due);
+        heap.set_typed_slot(0, None);
+        drop(heap);
+        drop(tv);
+        pages::buffer_released(at, 1 << 16);
+        crate::metal::memory::unwrap(at as usize, 0);
+        m.release(out.handle);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        assert_eq!(errors_after, errors_before, "the GPU must finish without errors");
+        assert_eq!(synced, 1, "the next frame hands the live shadow out once");
+        assert_eq!(got, vec![0x5a; 64], "the copy must contain the GPU write made after its first fill");
+    }
+
+    #[test]
+    fn shadow_gpu_sync_mode_defaults_to_frame() {
+        assert_eq!(parse_shadow_sync_mode(None), ShadowSync::Frame);
+        assert_eq!(parse_shadow_sync_mode(Some("frame")), ShadowSync::Frame);
+        assert_eq!(parse_shadow_sync_mode(Some(" 0 ")), ShadowSync::Off);
+        assert_eq!(parse_shadow_sync_mode(Some("off")), ShadowSync::Off);
+        assert_eq!(parse_shadow_sync_mode(Some("1")), ShadowSync::Writes);
+    }
+
     #[test]
     fn shadow_uav_range_gating_dirties_only_overlapping_shadows() {
         let _sync_guard = enable_shadow_gpu_sync_for_test();
@@ -6028,6 +6194,7 @@ mod tests {
                 count: 0x1000,
                 widen_w: None,
                 dirty: std::sync::atomic::AtomicBool::new(false),
+                synced_frame: AtomicU64::new(u64::MAX),
             }),
         });
         let s2 = Arc::new(TypedView {
@@ -6047,6 +6214,7 @@ mod tests {
                 count: 0x1000,
                 widen_w: None,
                 dirty: std::sync::atomic::AtomicBool::new(false),
+                synced_frame: AtomicU64::new(u64::MAX),
             }),
         });
         live_shadow_add(Arc::clone(&s1));
@@ -6081,7 +6249,7 @@ mod tests {
     }
 
     #[test]
-    fn shadow_gpu_sync_defaults_off_and_honors_env_override() {
+    fn shadow_write_tracking_defaults_off_and_honors_env_override() {
         assert!(!parse_shadow_gpu_sync_env(None));
         for v in ["", "0", "false", "off", "no", "FALSE", "OFF", "NO"] {
             assert!(!parse_shadow_gpu_sync_env(Some(v)), "expected false for {v:?}");
