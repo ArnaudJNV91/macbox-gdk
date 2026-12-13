@@ -44,6 +44,28 @@ repository is refused.
 4. On clean title exit, MacBox calls optional `macbox_plugin_shutdown()` in
    reverse load order.
 
+## Optional title frame callback
+
+An initialized plugin can also export the following function with C linkage
+and the default C calling convention. The v1 table and its size are unchanged.
+
+```c
+__declspec(dllexport) void macbox_plugin_present(uint64_t frame);
+```
+
+This runs synchronously on the presenting thread once per title PresentX,
+after assigning the one-based frame number and before the host presents.
+Generated frames do not cause callbacks. This is a CPU boundary, not a GPU
+completion or display timestamp. For example, a benchmark plugin can sample
+its local route clock here and tag the next camera pose with the frame number.
+Concurrent calls are serialized, but frame numbers may arrive out of order.
+
+Callbacks run in discovery order after initialization. Keep them short.
+Never re-enter PresentX, wait on rendering or perform blocking I/O here.
+On normal shutdown the host detaches all callbacks and waits for the current
+call before running any shutdown hook or unloading a plugin. A DLL without
+`macbox_plugin_init` receives no frame callbacks.
+
 ## Overlay API (Primitives & Dear ImGui)
 
 The overlay API is thread-safe and composites cleanly over the game frame (and
