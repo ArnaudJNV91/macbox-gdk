@@ -2433,7 +2433,7 @@ impl<'a> Lower<'a> {
             mesh::renumber_rows(&mut self.s.inputs, keep);
             mesh::renumber_rows(&mut self.s.outputs, keep);
         }
-        let (dxil, msl) = self.s.finish_with_msl();
+        let (dxil, msl) = self.s.finish_with_msl(self.x.mac.direct_msl);
         lowered.dxil = dxil;
         lowered.msl = msl;
         Ok(lowered)

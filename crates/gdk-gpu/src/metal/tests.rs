@@ -4744,6 +4744,7 @@ fn direct_msl_matches_dxil_converter_bit_for_bit() {
         host_wave32: true,
         narrow_waves: true,
         f16_host: true,
+        direct_msl: true,
         ..Default::default()
     };
     let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit");

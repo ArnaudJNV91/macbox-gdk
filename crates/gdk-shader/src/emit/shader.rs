@@ -712,12 +712,13 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(self) -> Vec<u8> {
-        self.finish_with_msl().0
+        self.finish_with_msl(false).0
     }
 
-    /// The finished DXIL container plus, for compute shaders, optional direct
-    /// MSL 3.2 source and threadgroup dimensions (bypassing DXIL + MSC on Metal).
-    pub fn finish_with_msl(mut self) -> (Vec<u8>, Option<(String, [u32; 3])>) {
+    /// The finished DXIL container plus, for compute shaders if `direct_msl`,
+    /// optional direct MSL 3.2 source and threadgroup dimensions (bypassing
+    /// DXIL + MSC on Metal).
+    pub fn finish_with_msl(mut self, direct_msl: bool) -> (Vec<u8>, Option<(String, [u32; 3])>) {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // Mac: the clean-up passes, before anything is declared about the
@@ -748,7 +749,7 @@ impl Shader {
             self.m.optimise_agx();
         }
         let compute = self.threads.is_some() && self.mesh.is_none() && self.gs.is_none();
-        let msl = if compute {
+        let msl = if compute && direct_msl {
             let threads = self.threads.unwrap();
             let map = self.msl_root_map(threads);
             match super::bitcode::msl::emit_compute_msl(&self.m, &map) {

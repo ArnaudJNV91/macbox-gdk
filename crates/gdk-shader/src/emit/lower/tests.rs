@@ -2672,7 +2672,7 @@ fn spd_image_uav_atomic_emits_globally_coherent_and_device_fences() {
     words.extend(mimg(0x08, 4, 2, 16, 1, false)); // image_store u1
     words.push(S_ENDPGM);
 
-    let lowered = lower_with(
+    let lowered = lower_mac(
         &words,
         vec![RootParam {
             root: RootType::Table,
@@ -2704,6 +2704,8 @@ fn spd_image_uav_atomic_emits_globally_coherent_and_device_fences() {
                 slot: 0,
             },
         ],
+        false,
+        super::Mac { direct_msl: true, ..Default::default() },
     )
     .expect("lower spd image uav");
     assert!(

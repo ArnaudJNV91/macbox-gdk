@@ -560,6 +560,13 @@ pub(crate) fn direct_msl_on() -> bool {
     *ON.get_or_init(|| std::env::var("MACBOX_METAL_DIRECT_MSL").is_ok_and(|v| v == "1"))
 }
 
+/// Whether compute shaders are translated to Metal source too: to build
+/// pipelines from it, to write it out, or for its group size, which an
+/// override without a `// threads:` line takes.
+pub(crate) fn wants_msl() -> bool {
+    crate::metal::on() && (direct_msl_on() || shader_dump_dir().is_some() || shader_override_dir().is_some())
+}
+
 pub(crate) fn direct_msl_stats() -> String {
     format!(
         "pipe_ok={} pipe_err={} pipe_skip={} emit=({})",
