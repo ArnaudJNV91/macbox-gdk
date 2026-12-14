@@ -2339,4 +2339,140 @@ kernel void main_cs(
         drop(map);
         tracer.release(m);
     }
+
+    /// `MACBOX_RT_BATCH_BENCH=1`: per-frame BLAS rebuilds through the bridge, as
+    /// `flush_blas_batch` issues them (batches of 32, two vertex buffers per BLAS
+    /// alternated frame to frame). Run once with and once without
+    /// `MACBOX_METAL_RT_SCRATCH_PER_JOB=1`. CPU = time in `rt_build_blas_batch`;
+    /// wall = until `rt_event` passes the last batch.
+    #[test]
+    fn blas_batch_bench() {
+        if std::env::var_os("MACBOX_RT_BATCH_BENCH").is_none() {
+            return;
+        }
+        let Some(m) = crate::metal::metal() else {
+            return;
+        };
+        if !m.supports_raytracing() {
+            return;
+        }
+        let per_job = std::env::var_os("MACBOX_METAL_RT_SCRATCH_PER_JOB").is_some_and(|v| v == "1");
+        let scratch = if per_job { "per-job" } else { "shared" };
+        let med = |v: &mut Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        // Progressive loads, about 64k to 1M triangles per frame.
+        for (blases, cells) in [(16usize, 45usize), (16, 90), (64, 90), (16, 181), (256, 45)] {
+            let tris = 2 * cells * cells;
+            let verts = tris * 3;
+            let grid = |phase: f32, i: usize| -> Vec<[f32; 3]> {
+                let p = |a: usize, b: usize| {
+                    let x = -1.0 + 2.0 * a as f32 / cells as f32;
+                    let y = -1.0 + 2.0 * b as f32 / cells as f32;
+                    [
+                        x + 2.5 * i as f32,
+                        y,
+                        0.2 * (4.0 * x + phase).sin() * (3.0 * y - phase).cos(),
+                    ]
+                };
+                let mut v = Vec::with_capacity(verts);
+                for b in 0..cells {
+                    for a in 0..cells {
+                        v.extend_from_slice(&[
+                            p(a, b),
+                            p(a + 1, b),
+                            p(a, b + 1),
+                            p(a + 1, b),
+                            p(a + 1, b + 1),
+                            p(a, b + 1),
+                        ]);
+                    }
+                }
+                v
+            };
+            let mut bufs = Vec::new();
+            let mut geoms: Vec<[RtGeomDesc; 2]> = Vec::new();
+            for i in 0..blases {
+                let mut pair = [RtGeomDesc::default(); 2];
+                for (k, g) in pair.iter_mut().enumerate() {
+                    let v = grid(0.9 * k as f32, i);
+                    let bytes = std::mem::size_of_val(&v[..]);
+                    let b = m.new_buffer(bytes).expect("vertex buffer");
+                    // SAFETY: `b` holds `bytes` bytes.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            v.as_ptr().cast::<u8>(),
+                            b.cpu as *mut u8,
+                            bytes,
+                        )
+                    };
+                    *g = RtGeomDesc {
+                        vertex_buf: b.handle,
+                        vertex_stride: 12,
+                        vertex_count: verts as u64,
+                        opaque: 1,
+                        ..Default::default()
+                    };
+                    bufs.push(b);
+                }
+                geoms.push(pair);
+            }
+            let pre = m.rt_prebuild_blas(&geoms[0][..1], false).expect("prebuild");
+            let mut handles: Vec<u64> = vec![0; blases];
+            let (mut cpu, mut wall) = (Vec::new(), Vec::new());
+            for frame in 0..18 {
+                let parity = (frame + 1) % 2;
+                let mut old = Vec::new();
+                let t = std::time::Instant::now();
+                let mut cpu_ms = 0.0;
+                let mut last = 0;
+                for chunk in (0..blases).collect::<Vec<_>>().chunks(32) {
+                    let mut jobs: Vec<RtBlasJob> = chunk
+                        .iter()
+                        .map(|&i| RtBlasJob {
+                            geoms_ptr: geoms[i][parity..].as_ptr() as u64,
+                            geom_count: 1,
+                            flags: 0x8 | 0x10,
+                            ..Default::default()
+                        })
+                        .collect();
+                    let c = std::time::Instant::now();
+                    last = m.rt_build_blas_batch(&mut jobs, false).expect("batch");
+                    cpu_ms += c.elapsed().as_secs_f64() * 1e3;
+                    for (j, &i) in jobs.iter().zip(chunk) {
+                        assert!(j.ok != 0, "a job failed");
+                        if handles[i] != 0 {
+                            old.push(handles[i]);
+                        }
+                        handles[i] = j.handle;
+                    }
+                }
+                m.rt_wait_blas(last);
+                let wall_ms = t.elapsed().as_secs_f64() * 1e3;
+                for h in old {
+                    m.release(h);
+                }
+                if frame >= 3 {
+                    cpu.push(cpu_ms);
+                    wall.push(wall_ms);
+                }
+            }
+            for h in handles {
+                if h != 0 {
+                    m.release(h);
+                }
+            }
+            let wmin = wall.iter().copied().fold(f64::MAX, f64::min);
+            println!(
+                "batch-bench case={blases}x{tris} scratch={scratch} build_scratch_kb={} cpu_ms_med={:.3} wall_ms_med={:.3} wall_ms_min={wmin:.3}",
+                pre.build_scratch / 1024,
+                med(&mut cpu),
+                med(&mut wall)
+            );
+            for b in bufs {
+                m.release(b.handle);
+            }
+        }
+    }
 }
