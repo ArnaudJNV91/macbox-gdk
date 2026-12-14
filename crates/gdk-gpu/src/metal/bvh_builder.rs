@@ -2057,4 +2057,286 @@ mod tests {
         assert!(out[1].iter().all(|v| v.is_nan()));
         assert!(out[2].iter().all(|v| v.is_nan()));
     }
+
+    const TRACE_CELLS: usize = 24;
+    const TRACE_SIDE: u32 = 64;
+
+    /// A wavy grid over [-1, 1]^2 at step `k`, as non-indexed float3 triangles
+    /// (2 * 24 * 24).
+    fn wavy_grid(k: u32) -> Vec<[f32; 3]> {
+        wavy_grid_n(k, TRACE_CELLS)
+    }
+
+    /// The same grid with `n * n` cells.
+    fn wavy_grid_n(k: u32, n: usize) -> Vec<[f32; 3]> {
+        let t = k as f32;
+        let p = |i: usize, j: usize| {
+            let x = -1.0 + 2.0 * i as f32 / n as f32;
+            let y = -1.0 + 2.0 * j as f32 / n as f32;
+            [
+                x,
+                y,
+                0.25 * (3.0 * x + 0.7 * t).sin() * (2.0 * y + 0.4 * t).cos() + 0.05 * t,
+            ]
+        };
+        let mut v = Vec::with_capacity(n * n * 6);
+        for j in 0..n {
+            for i in 0..n {
+                v.extend_from_slice(&[
+                    p(i, j),
+                    p(i + 1, j),
+                    p(i, j + 1),
+                    p(i + 1, j),
+                    p(i + 1, j + 1),
+                    p(i, j + 1),
+                ]);
+            }
+        }
+        v
+    }
+
+    const TRACE_MSL: &str = r#"
+#include <metal_stdlib>
+using namespace metal;
+using namespace raytracing;
+struct HeapEntry { ulong gpu; ulong view; ulong metadata; };
+struct Prim { primitive_acceleration_structure as; };
+kernel void main_cs(
+    const device HeapEntry *heap [[buffer(0)]],
+    const device HeapEntry *samplers [[buffer(1)]],
+    constant uchar *root_args [[buffer(2)]],
+    uint3 tid [[thread_position_in_grid]]
+) {
+    const uint n = 64u;
+    uint i = tid.x;
+    if (i >= n * n) { return; }
+    const device Prim *s = reinterpret_cast<const device Prim *>(heap[0].gpu);
+    float u = (float(i % n) + 0.5f) / float(n);
+    float v = (float(i / n) + 0.5f) / float(n);
+    ray r(float3(-0.98f + 1.96f * u, -0.98f + 1.96f * v, -10.0f), normalize(float3(0.05f, 0.03f, 1.0f)), 0.0f, 100.0f);
+    intersector<triangle_data> isect;
+    isect.assume_geometry_type(geometry_type::triangle);
+    isect.force_opacity(forced_opacity::opaque);
+    intersection_result<triangle_data> res = isect.intersect(r, s[tid.y].as);
+    device float *out = reinterpret_cast<device float *>(heap[1].gpu);
+    out[tid.y * n * n + i] = res.type == intersection_type::triangle ? res.distance : -1.0f;
+}
+"#;
+
+    /// Traces a 64 x 64 grid of rays against up to 4 BLASes (by resource id) in one dispatch.
+    struct BlasTracer {
+        pipe: Handle,
+        threads: [u64; 3],
+        ids: crate::metal::SharedBuffer,
+        out: crate::metal::SharedBuffer,
+        heap: crate::metal::SharedBuffer,
+    }
+
+    impl BlasTracer {
+        const RAYS: usize = (TRACE_SIDE * TRACE_SIDE) as usize;
+
+        fn new(m: &crate::metal::Metal) -> Self {
+            let p = m
+                .compute_pipeline_msl(TRACE_MSL, [64, 1, 1])
+                .expect("trace MSL");
+            let ids = m.new_buffer(64).expect("ids");
+            let out = m.new_buffer(Self::RAYS * 4 * 4).expect("out");
+            let heap = m.new_buffer(64).expect("heap");
+            let entries: [u64; 6] = [ids.gpu, 0, 64, out.gpu, 0, (Self::RAYS * 16) as u64];
+            // SAFETY: the heap buffer holds 64 bytes.
+            unsafe { std::ptr::copy_nonoverlapping(entries.as_ptr(), heap.cpu as *mut u64, 6) };
+            BlasTracer {
+                pipe: p.handle,
+                threads: p.threads,
+                ids,
+                out,
+                heap,
+            }
+        }
+
+        fn trace(&self, m: &crate::metal::Metal, rids: &[u64]) -> Vec<Vec<f32>> {
+            assert!(rids.len() <= 4);
+            // SAFETY: `ids` holds 8 words and `out` 4 * RAYS floats.
+            unsafe {
+                std::ptr::copy_nonoverlapping(rids.as_ptr(), self.ids.cpu as *mut u64, rids.len());
+                std::ptr::write_bytes(self.out.cpu as *mut u8, 0xFF, Self::RAYS * 16);
+            }
+            let groups = (Self::RAYS as u32).div_ceil(self.threads[0] as u32);
+            let mut s = crate::metal::Stream::default();
+            s.dispatch(
+                self.pipe,
+                self.threads,
+                (self.heap.handle, 0),
+                &[],
+                [groups, rids.len() as u32, 1],
+            );
+            let serial = m.submit(&mut s).expect("submit");
+            assert!(
+                m.wait(serial, std::time::Duration::from_secs(30)) >= serial,
+                "the trace did not finish"
+            );
+            // SAFETY: `out` holds 4 * RAYS floats.
+            let all =
+                unsafe { std::slice::from_raw_parts(self.out.cpu as *const f32, Self::RAYS * 4) };
+            (0..rids.len())
+                .map(|s| all[s * Self::RAYS..(s + 1) * Self::RAYS].to_vec())
+                .collect()
+        }
+
+        /// Keeps the pipeline: releasing it right after `wait` can trip the
+        /// Metal validation layer while its command buffer completes.
+        fn release(self, m: &crate::metal::Metal) {
+            for h in [self.ids.handle, self.out.handle, self.heap.handle] {
+                m.release(h);
+            }
+        }
+    }
+
+    /// A fresh static build of `verts`, the reference a batched build must match.
+    fn fresh_blas(
+        m: &crate::metal::Metal,
+        verts: &[[f32; 3]],
+    ) -> (Blas, crate::metal::SharedBuffer) {
+        let bytes = std::mem::size_of_val(verts);
+        let vbuf = m.new_buffer(bytes.max(64)).expect("reference vertices");
+        // SAFETY: `vbuf` holds `bytes` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vbuf.cpu as *mut u8, bytes)
+        };
+        let geom = RtGeomDesc {
+            vertex_buf: vbuf.handle,
+            vertex_stride: 12,
+            vertex_count: verts.len() as u64,
+            opaque: 1,
+            ..Default::default()
+        };
+        (
+            m.rt_build_blas(&[geom], true, false)
+                .expect("reference BLAS"),
+            vbuf,
+        )
+    }
+
+    /// Rays whose hit or miss differ, and the largest distance gap between hits.
+    fn hit_diff(a: &[f32], b: &[f32]) -> (usize, f32) {
+        let mut differ = 0;
+        let mut gap = 0.0f32;
+        for (x, y) in a.iter().zip(b) {
+            assert!(
+                !x.is_nan() && !y.is_nan(),
+                "a ray's result was never written"
+            );
+            if (*x >= 0.0) != (*y >= 0.0) {
+                differ += 1;
+            } else if *x >= 0.0 {
+                gap = gap.max((x - y).abs());
+            }
+        }
+        (differ, gap)
+    }
+
+    /// Thirty-two small builds of eight sizes, sent as one batch, then four of
+    /// 65,522 triangles, which the staging limit splits into further batches.
+    /// All batches are committed back to back without waiting, and each build
+    /// is traced against a fresh build of its own geometry. With
+    /// `MACBOX_METAL_RT_SCRATCH_PER_JOB=1` the builds of a batch get separate
+    /// scratch ranges and may overlap on the GPU; the first large batch needs a
+    /// larger scratch buffer, so the buffer is replaced while the first batch
+    /// may still be running, and later batches reuse ranges of that buffer.
+    /// Without the switch every build uses offset 0.
+    #[test]
+    fn batched_builds_each_match_a_fresh_build() {
+        let Some(m) = crate::metal::metal() else {
+            return;
+        };
+        if !m.supports_raytracing() {
+            return;
+        }
+        const BASE: u64 = 0x7E58_0000_0000;
+        const SMALL: usize = 32;
+        const JOBS: usize = SMALL + 4;
+        let va = |j: usize| BASE + ((j as u64) << 28);
+        let tracer = BlasTracer::new(m);
+        let full = wavy_grid(0).len();
+        // Eight shapes and vertex counts, so the scratch sizes differ too. They
+        // repeat: shapes further along drift out of the tracer's rays.
+        let grids: Vec<Vec<[f32; 3]>> = (0..JOBS)
+            .map(|j| {
+                let k = j % 8;
+                if j < SMALL {
+                    wavy_grid(3 * k as u32)[..full - 42 * k].to_vec()
+                } else {
+                    wavy_grid_n(3 * k as u32, 181)
+                }
+            })
+            .collect();
+        let geoms: Vec<D3d12GeomDesc> = grids
+            .iter()
+            .map(|v| D3d12GeomDesc {
+                ty: 0,
+                flags: 1,
+                tris: D3d12TrianglesDesc {
+                    transform3x4_va: 0,
+                    index_format: 0,
+                    vertex_format: 6,
+                    index_count: 0,
+                    vertex_count: v.len() as u32,
+                    index_buffer_va: 0,
+                    vertex_buffer_va: v.as_ptr() as u64,
+                    vertex_stride: 12,
+                },
+            })
+            .collect();
+        let descs: Vec<D3d12BuildDesc> = geoms
+            .iter()
+            .enumerate()
+            .map(|(j, g)| D3d12BuildDesc {
+                dest_va: va(j),
+                inputs: D3d12Inputs {
+                    ty: 1,
+                    flags: 0,
+                    num_descs: 1,
+                    descs_layout: 0,
+                    data: (g as *const D3d12GeomDesc) as u64,
+                },
+                src_va: 0,
+                scratch_va: 0,
+            })
+            .collect();
+        shadow_build_batch(
+            JOBS as u32,
+            descs.as_ptr().cast(),
+            std::mem::size_of::<D3d12BuildDesc>(),
+        );
+        m.rt_wait_idle();
+        for (j, v) in grids.iter().enumerate() {
+            let rid = {
+                let map = blas_map().read().unwrap_or_else(|e| e.into_inner());
+                map.get(&va(j))
+                    .expect("the BLAS was shadowed")
+                    .blas
+                    .gpu_resource_id
+            };
+            let (fresh, fresh_vb) = fresh_blas(m, v);
+            let res = tracer.trace(m, &[rid, fresh.gpu_resource_id]);
+            m.release(fresh.handle);
+            m.release(fresh_vb.handle);
+            let hits = res[0].iter().filter(|t| **t >= 0.0).count();
+            assert!(
+                hits > BlasTracer::RAYS / 4,
+                "build {j}: too few hits ({hits})"
+            );
+            let (differ, gap) = hit_diff(&res[0], &res[1]);
+            assert!(
+                differ == 0 && gap < 1e-4,
+                "build {j}: batch vs fresh build: {differ} rays differ, max gap {gap}"
+            );
+        }
+        let mut map = blas_map().write().unwrap_or_else(|e| e.into_inner());
+        for j in 0..JOBS {
+            map.remove(&va(j));
+        }
+        drop(map);
+        tracer.release(m);
+    }
 }

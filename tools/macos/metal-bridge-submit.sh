@@ -5142,6 +5142,25 @@ static void ensure_rt_queue(void)
     }
 }
 
+/* MACBOX_METAL_RT_SCRATCH_PER_JOB=1 (experimental, default off): each build of a
+ * BLAS batch gets its own scratch range instead of all sharing offset 0, so
+ * Metal can run them side by side rather than one after another. The ranges of
+ * one batch may add up to 64 MiB; above that, or with the switch off, every
+ * build uses offset 0 as before. This caps the ranges, not the memory: a single
+ * larger build still grows the buffer, and a replaced buffer lives until the
+ * batches that use it complete. */
+static int rt_scratch_per_job(void)
+{
+    static _Atomic int on = -1;
+    int v = atomic_load_explicit(&on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("MACBOX_METAL_RT_SCRATCH_PER_JOB");
+        v = (e && strcmp(e, "1") == 0) ? 1 : 0;
+        atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v;
+}
+
 static id<MTLBuffer> ensure_rt_scratch(int is_tlas, u64 need)
 {
     if (need < 256) need = 256;
@@ -5365,6 +5384,10 @@ static NTSTATUS rt_build(void *p)
             NSMutableArray *asses = [NSMutableArray arrayWithCapacity:(NSUInteger)a->count];
             uint8_t *refits = calloc((size_t)a->count, 1);
             if (!refits) return 0;
+            /* Only with the switch on; if this fails, every build uses offset 0. */
+            int per_job_on = rt_scratch_per_job();
+            u64 *scratch_offs = per_job_on ? calloc((size_t)a->count, sizeof(u64)) : NULL;
+            u64 scratch_total = 0;
             u64 max_scratch = 256;
             int any_dynamic = 0;
             int any_refit = 0;
@@ -5398,17 +5421,23 @@ static NTSTATUS rt_build(void *p)
                 if (jobs[i].flags & (2 | 8)) any_dynamic = 1;
                 if (do_refit) any_refit = 1;
                 refits[valid_n] = (uint8_t)do_refit;
+                if (scratch_offs) {
+                    scratch_offs[valid_n] = scratch_total;
+                    scratch_total += (scratch_sz + 255) & ~255ULL;
+                }
                 valid_n++;
                 [descs addObject:desc];
                 [asses addObject:as];
             }
             if (valid_n == 0) {
                 free(refits);
+                free(scratch_offs);
                 return 0;
             }
+            int per_job = scratch_offs && scratch_total <= (64ULL << 20);
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
             if (any_new) commit_residency_rt();
-            id<MTLBuffer> scratch = ensure_rt_scratch(0, max_scratch);
+            id<MTLBuffer> scratch = ensure_rt_scratch(0, per_job ? scratch_total : max_scratch);
             if (!scratch) {
                 for (u64 i = 0; i < a->count; i++) {
                     if (jobs[i].ok && !(jobs[i].flags & 4) && jobs[i].handle) {
@@ -5419,6 +5448,7 @@ static NTSTATUS rt_build(void *p)
                     jobs[i].ok = 0;
                 }
                 free(refits);
+                free(scratch_offs);
                 return 0;
             }
             os_unfair_lock_lock(&rt_queue_lock);
@@ -5436,13 +5466,25 @@ static NTSTATUS rt_build(void *p)
                     [cb encodeWaitForEvent:compute_event value:c_ser];
                 }
             }
+            /* With the switch on the buffer grows more often. A batch on a new
+             * buffer shares no scratch with the previous batch, so Metal may run
+             * the two side by side; wait for the last RT signal so that this
+             * batch cannot signal rt_event first. */
+            if (per_job_on && rt_event) {
+                static void *last_scratch; /* under rt_queue_lock */
+                u64 r_ser = atomic_load_explicit(&rt_event_val, memory_order_acquire);
+                if ((__bridge void *)scratch != last_scratch && r_ser > 0 && rt_event.signaledValue < r_ser) {
+                    [cb encodeWaitForEvent:rt_event value:r_ser];
+                }
+                last_scratch = (__bridge void *)scratch;
+            }
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
             if (rt_err_info > 0) enc.label = @"rt-blas-batch";
             for (NSUInteger i = 0; i < valid_n; i++) {
                 if (refits[i]) {
-                    [enc refitAccelerationStructure:asses[i] descriptor:descs[i] destination:asses[i] scratchBuffer:scratch scratchBufferOffset:0];
+                    [enc refitAccelerationStructure:asses[i] descriptor:descs[i] destination:asses[i] scratchBuffer:scratch scratchBufferOffset:(NSUInteger)(per_job ? scratch_offs[i] : 0)];
                 } else {
-                    [enc buildAccelerationStructure:asses[i] descriptor:descs[i] scratchBuffer:scratch scratchBufferOffset:0];
+                    [enc buildAccelerationStructure:asses[i] descriptor:descs[i] scratchBuffer:scratch scratchBufferOffset:(NSUInteger)(per_job ? scratch_offs[i] : 0)];
                 }
             }
             [enc endEncoding];
@@ -5476,6 +5518,7 @@ static NTSTATUS rt_build(void *p)
             [cb commit];
             os_unfair_lock_unlock(&rt_queue_lock);
             free(refits);
+            free(scratch_offs);
             if (a->flags & 1) {
                 [cb waitUntilCompleted];
                 if (cb.status == MTLCommandBufferStatusError) {
