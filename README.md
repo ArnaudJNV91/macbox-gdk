@@ -145,6 +145,7 @@ Most of these are **already set to their optimal values in `tools/macos/run.sh`*
 |---|---|---|---|
 | `MACBOX_LOG` | `error`, `warn`, `info`, `debug` | `warn` | Rust tracing log verbosity. |
 | `MACBOX_METAL_STATS` | `0`, `1`, `2`, `3` | `0` | `1`: prints per-frame Metal command/barrier/CPU/memory breakdowns every 5 s. **`2`**: also enables Apple Silicon hardware GPU pass timestamps (`gpu_ms/frame` and `gpu_hot/frame`). **`3`**: strict per-shader compute attribution (`Top 24` compute + `Top 8` render + `enc_cpu_split`). |
+| `MACBOX_QUEUE_OBSERVER` | `0`, `1` | `0` | Opt-in Metal queue snapshots to stderr after 4, 8, and 12 unchanged frame samples once frame 300 is reached. Samples are one second apart; pauses can trigger snapshots and unavailable values are reported as such. |
 | `MACBOX_KEYS` | `'sec:Key:hold,...'` | unset | Scripted keypresses for automated pre-warming / testing (e.g. `MACBOX_KEYS='30:Enter:0.6'`). |
 
 ### Recommended Presets
