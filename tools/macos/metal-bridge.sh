@@ -3236,11 +3236,26 @@ static double fgp_current_bias(void)
     return b;
 }
 
+// `MACBOX_FG_AUTO` as `crates/gdk-gpu/src/fg_auto.rs` reads it: on unless
+// unset, empty, `0`, `off` or `false` (white space around it ignored).
+static int fg_auto_env_on(const char *v)
+{
+    if (!v) return 0;
+    while (*v == ' ' || (*v >= '\t' && *v <= '\r')) v++;
+    size_t n = strlen(v);
+    while (n && (v[n - 1] == ' ' || (v[n - 1] >= '\t' && v[n - 1] <= '\r'))) n--;
+    return !(n == 0 || (n == 1 && v[0] == '0') || (n == 3 && !strncmp(v, "off", 3))
+             || (n == 5 && !strncmp(v, "false", 5)));
+}
+
 // `MACBOX_METALFX_FG=1` interpolates from the depth and motion vectors that a
 // title's FidelityFX temporal upscale hands `K_TEMPORAL_UPSCALE`. A title that
 // never runs one leaves FG idle for the whole session (`interp=0` in every
 // `fg pacing` line); say so once, after 60 s of presented frames, so a user
-// does not read the flag as having no effect for another reason.
+// does not read the flag as having no effect for another reason. Without
+// `MACBOX_FG_AUTO=1` the note names it (it takes them from the title's render
+// passes instead); with it, `K_FG_SNAPSHOT` never came either, and the
+// recorder's `fg auto: report` lines say why.
 static void fg_idle_note(double report_s, u64 interp_shown)
 {
     static double idle_s;
@@ -3253,16 +3268,27 @@ static void fg_idle_note(double report_s, u64 interp_shown)
     if (idle_s < 60.0) return;
     said = 1;
     u64 upscales = atomic_load_explicit(&fg_upscales_seen, memory_order_relaxed);
+    const char *ran = upscales ? "the title's FidelityFX temporal upscale ran without depth and motion vectors that "
+                                 "interpolation can use"
+                               : "the title ran no FidelityFX temporal upscale";
+    if (fg_auto_env_on(getenv("MACBOX_FG_AUTO"))) {
+        fprintf(stderr,
+                "macbox_metal: MetalFX frame interpolation is on (MACBOX_METALFX_FG=1, MACBOX_FG_AUTO=1) but idle: in "
+                "%.0f s of presented frames %s, and MACBOX_FG_AUTO=1 took no depth and motion snapshot from its render "
+                "passes, so no frame was interpolated. The `fg auto: report` lines in the log (info level, after 300 "
+                "frames with render passes) say whether a velocity target was locked and list the candidates; "
+                "MACBOX_METALFX_FG=0 (--no-fg) skips the idle FG bookkeeping\n",
+                idle_s, ran);
+        return;
+    }
     fprintf(stderr,
             "macbox_metal: MetalFX frame interpolation is on (MACBOX_METALFX_FG=1) but idle: in %.0f s of "
             "presented frames %s, which is where interpolation takes its depth and motion vectors, so no frame "
             "was interpolated. Some titles use their upscaler only under another console profile (try "
-            "--console series-s) or another upscaler setting in the title; MACBOX_METALFX_FG=0 (--no-fg) skips "
-            "the idle FG bookkeeping\n",
-            idle_s,
-            upscales ? "the title's FidelityFX temporal upscale ran without depth and motion vectors that "
-                       "interpolation can use"
-                     : "the title ran no FidelityFX temporal upscale");
+            "--console series-s) or another upscaler setting in the title; a title that does its own "
+            "anti-aliasing instead can get frame generation from MACBOX_FG_AUTO=1 (--fg-auto), which takes them "
+            "from its render passes; MACBOX_METALFX_FG=0 (--no-fg) skips the idle FG bookkeeping\n",
+            idle_s, ran);
 }
 
 // FG pacing base: the title's own frame cadence, from the GPU end times of the

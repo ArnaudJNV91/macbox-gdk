@@ -275,7 +275,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_FG_PACE_SOURCE` | `gpu`, `present` | `gpu` | Base frame time for FG pacing: the GPU completion cadence of title frames, or `present` for the older present-interval estimate (includes the hold itself). |
 | `MACBOX_FG_ENQUEUE_BLOCK` | `0`, `1` | `0` | `1` makes the submit thread wait for the FG present worker; by default a stale queued frame is replaced and counted as `fg_skipped`. |
 | `MACBOX_FG_AUTO_BIAS` | `0`, `1` | `1` | Closed-loop on-glass FG pacing bias compensating macOS fullscreen Direct-to-Display `afterMinimumDuration` shortfall (~16.7 ms on 120 Hz ProMotion) while leaving windowed mode untouched. |
-| `MACBOX_FG_AUTO` | `0`, `1` | `0` | With `MACBOX_METALFX_FG=1`: frame generation for titles that resolve their own TAA and never dispatch the FidelityFX temporal upscaler; depth and motion vectors are taken from the title's own render passes (velocity target found by render-target shape). See `docs/macos.md` for the details and logs. |
+| `MACBOX_FG_AUTO` | `0`, `1` | `0` | With `MACBOX_METALFX_FG=1`: frame generation for titles that resolve their own TAA and never dispatch the FidelityFX temporal upscaler; depth and motion vectors are taken from the title's own render passes (velocity target found by render-target shape). `./macbox.sh --fg-auto` sets it and turns `MACBOX_METALFX_FG` on. See `docs/macos.md` for the details and logs. |
 | `MACBOX_FG_AUTO_MV` | `px`, `uv`, `ndc` (`,-` negates) | calibrated | Motion-vector units of the velocity target `MACBOX_FG_AUTO` found; unset, the bridge calibrates them on the first frames with camera motion. |
 | `MACBOX_FG_AUTO_DEPTH_REV` | `0`, `1` | `1` | Depth direction for `MACBOX_FG_AUTO` when the depth target's clear was not seen. |
 | `MACBOX_FG_AUTO_UI` | `mask`, `zero-motion`, `off` | `mask` | UI drawn into the presented image under `MACBOX_FG_AUTO`: `mask` interpolates pre-UI copies and keeps the real frame's UI; tuned by `MACBOX_FG_AUTO_UI_PRE`, `_EPS`, `_DILATE`, `_HOLD`, `_ZM`, `_BARS` (see `docs/macos.md`). |
@@ -358,6 +358,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_MOUSE_SENS` | float | `1.0` | Mouse look sensitivity multiplier. |
 | `MACBOX_MOUSE_DEADZONE` | float | `0.16` | Right-stick deadzone compensation for mouse look. |
 | `MACBOX_STEER_RAMP` | `0`, `1` | `1` | Smooth analog steering ramp on `A`/`D` for driving. |
+| `MACBOX_ONE_PAD` | `0`, `1` | `0` | One always-present pad fed by the keyboard, the mouse and every controller, so keyboard and controller work at the same time (`./macbox.sh --one-pad`); two controllers are then one player. See `docs/macos.md`. |
 | `MACBOX_INPUT_LATCH` / `MACBOX_INPUT_REFOCUS` | `0`, `1` | `1` | Latch fast key taps between polls and clear held keys on window refocus. |
 
 ### Profiling & Debugging

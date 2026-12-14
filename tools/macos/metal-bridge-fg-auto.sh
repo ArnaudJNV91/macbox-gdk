@@ -666,6 +666,58 @@ static void fg_pre_update(int kind, double used, double other)
     }
 }
 
+// The copy before the first pass (`MACBOX_FG_AUTO_UI_PRE=before`, the default;
+// `auto` switches by itself) of a title whose first render pass into the
+// presented image is the scene's upscale or resolve is an older frame: the
+// mask then covers most of the image whenever the camera moves, and the
+// interpolated frames show the real frame's pixels there. `fg_pre_hint_due`
+// says so once, from the blocks that differ (`used`: without dilation, hold
+// or bars) of each masked frame: the time since the last masked frame counts
+// up when it is over the 60% at which `auto` leaves "before", down (not below
+// zero) when it is under the 30% at which `auto` comes back, and not at all in
+// between; the hint is due when the count reaches `FG_PRE_HINT_NS`. A still
+// camera thus slows the count without undoing it, and gameplay with a working
+// copy (low) drains what menus and fades over a live scene added. A gap of
+// over `FG_PRE_HINT_GAP_NS` without a masked frame (a menu or loading screen
+// without the velocity pass, calibration, a stall) adds nothing and keeps the
+// count. Measured mix of the broken case, about 70% of the time high and 30%
+// low: net 0.4 s a second, due after about 75 s of masked frames.
+#define FG_PRE_HINT_NS 30000000000ull
+#define FG_PRE_HINT_GAP_NS 1000000000ull
+struct fg_pre_hint {
+    u64 last, high;
+    int said;
+};
+static int fg_pre_hint_due(struct fg_pre_hint *h, u64 now, double used)
+{
+    if (h->said) return 0;
+    if (h->last && now > h->last && now - h->last <= FG_PRE_HINT_GAP_NS) {
+        u64 dt = now - h->last;
+        if (used > 0.60) h->high += dt;
+        else if (used < 0.30) h->high = h->high > dt ? h->high - dt : 0;
+    }
+    h->last = now;
+    if (h->high < FG_PRE_HINT_NS) return 0;
+    h->said = 1;
+    return 1;
+}
+static struct fg_pre_hint fg_pre_hint_st;
+
+static void fg_pre_hint(double used)
+{
+    os_unfair_lock_lock(&fg_pre_lock);
+    int due = fg_pre_hint_due(&fg_pre_hint_st, now_ns(), used);
+    os_unfair_lock_unlock(&fg_pre_lock);
+    if (due)
+        fprintf(stderr, "macbox_metal: fg auto: with the copy before the first pass (MACBOX_FG_AUTO_UI_PRE=before, the "
+                "default), masked frames where the ui mask covered over 60%% of the image have lasted 30 s longer in all "
+                "than those where it covered under 30%%: under the mask the interpolated frames "
+                "show the real frame's pixels, so frame generation smooths little. Menus, loading screens and fades "
+                "legitimately look like this; if gameplay does, the title's first render pass into the presented image is "
+                "probably the scene's upscale or resolve: try MACBOX_FG_AUTO_UI_PRE=after, or MACBOX_FG_AUTO_UI_PRE=auto "
+                "to let the bridge pick the copy\n");
+}
+
 // `MACBOX_FG_AUTO_UI=mask`, before the interpolator: this frame's UI mask
 // from the final image `fin` against pre-UI copy `pre` (`kind` 1 after, 2
 // before; `alt`, or nil, the other copy, measured for the log), dilated,
@@ -766,6 +818,7 @@ static int fg_ui_prepare(id<MTLCommandBuffer> cb, id<MTLTexture> fin, id<MTLText
         double other = has_alt ? (double)n[1] / blocks : -1.0;
         double masked = (double)n[2] / blocks;
         fg_pre_update(k, used, other);
+        if (k == 1 && fg_pre_forced() == 1) fg_pre_hint(used);
         const uint32_t *br = (const uint32_t *)barb.contents + slot * 4;
         uint32_t px[4] = { br[0] * 4u, (uint32_t)(bh - br[1]) * 4u, br[2] * 4u, (uint32_t)(bw - br[3]) * 4u };
         if (bars) {

@@ -49,4 +49,48 @@ explicit=$(MACBOX_TEST_MEM_GIB=36 PATH="$tmp/bin:$PATH" \
     sh "$root/macbox.sh" --dry-run --preset quality "$tmp/title.exe")
 printf '%s\n' "$explicit" | grep -F "using preset 'quality'" >/dev/null
 
+# --one-pad and --fg-auto; --fg-auto turns frame generation on over a
+# preset's default, and --no-fg or MACBOX_METALFX_FG in the environment win.
+# `fg_env`: extra environment assignments for `flags`.
+fg_env=
+flags() {
+    env -u MACBOX_METALFX_FG -u MACBOX_FG_AUTO -u MACBOX_ONE_PAD MACBOX_TEST_MEM_GIB=16 PATH="$tmp/bin:$PATH" \
+        $fg_env sh "$root/macbox.sh" --dry-run --preset low-ram "$@" "$tmp/title.exe" 2>&1
+}
+expect() {
+    printf '%s\n' "$out" | grep -F -- "$1" >/dev/null || {
+        echo "launcher flags: missing '$1'" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+    }
+}
+reject() {
+    if printf '%s\n' "$out" | grep -F -- "$1" >/dev/null; then
+        echo "launcher flags: unexpected '$1'" >&2
+        printf '%s\n' "$out" >&2
+        exit 1
+    fi
+}
+out=$(flags)
+expect '  MACBOX_METALFX_FG=0'
+reject 'MACBOX_FG_AUTO='
+reject 'MACBOX_ONE_PAD='
+out=$(flags --one-pad)
+expect '  MACBOX_ONE_PAD=1'
+out=$(flags --fg-auto)
+expect '  MACBOX_METALFX_FG=1'
+expect '  MACBOX_FG_AUTO=1'
+out=$(flags --fg-auto --no-fg)
+expect '  MACBOX_METALFX_FG=0'
+expect 'macbox: --fg-auto ignored: frame generation is off (--no-fg)'
+reject 'MACBOX_FG_AUTO='
+fg_env=MACBOX_METALFX_FG=0
+out=$(flags --fg-auto)
+expect '  MACBOX_METALFX_FG=0'
+expect 'macbox: --fg-auto ignored: frame generation is off (MACBOX_METALFX_FG=0)'
+reject 'MACBOX_FG_AUTO='
+out=$(flags --fg-auto --fg)
+expect '  MACBOX_METALFX_FG=1'
+expect '  MACBOX_FG_AUTO=1'
+
 echo 'preset-selection: ok'
