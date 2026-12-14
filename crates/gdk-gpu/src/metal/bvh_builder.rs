@@ -2345,7 +2345,9 @@ kernel void main_cs(
     /// must not get the end of the buffer as its offset: Metal validation
     /// (`MTL_DEBUG_LAYER=1`) rejects an offset equal to the buffer length.
     /// It skips, saying why, when this GPU gives the refit scratch (the M5 we
-    /// tested gives it none) or when no build sizes fill the target exactly.
+    /// tested gives it none), when no build sizes fill the target exactly, or
+    /// when `MACBOX_METAL_RT_SCRATCH_PER_JOB_MIB` sets a cap below the 4 MiB
+    /// the buffer starts at.
     /// The buffer only grows, so the edge is reached only while it is at most
     /// the target long: alone, or after the other batch test. The offset rule
     /// itself is checked without a GPU by `tools/macos/tests/metal-rt-scratch.sh`.
@@ -2358,7 +2360,15 @@ kernel void main_cs(
             return;
         }
         const MAX_TRIS: usize = 60_000;
-        const TARGET: u64 = 16 << 20;
+        // 16 MiB is under every default cap. A smaller cap can only come from
+        // MACBOX_METAL_RT_SCRATCH_PER_JOB_MIB; then fill that instead, since a
+        // batch above the cap shares offset 0 and has no edge to test.
+        let cap_mib = std::env::var("MACBOX_METAL_RT_SCRATCH_PER_JOB_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|v| (1..=256).contains(v))
+            .unwrap_or(16);
+        let target: u64 = cap_mib.min(16) << 20;
         // One strip of triangles; every build reads a prefix of it.
         let mut v: Vec<[f32; 3]> = Vec::with_capacity(MAX_TRIS * 3);
         for t in 0..MAX_TRIS {
@@ -2409,22 +2419,26 @@ kernel void main_cs(
             }
             (range(lo) == want).then_some(lo)
         };
-        // Full builds, then at most two that bring the total to exactly TARGET.
+        // Full builds, then at most two that bring the total to exactly target.
         let plan = || -> Result<Vec<usize>, String> {
+            // The scratch buffer is never shorter than 4 MiB.
+            if target < (4 << 20) {
+                return Err(format!("a cap of {cap_mib} MiB is below the 4 MiB buffer"));
+            }
             if refit_scratch != 0 {
                 return Err(format!(
                     "a refit needs {refit_scratch} bytes of scratch on this GPU"
                 ));
             }
             let full = range(MAX_TRIS);
-            if full == 0 || full > TARGET {
+            if full == 0 || full > target {
                 return Err(format!(
                     "a build of {MAX_TRIS} triangles needs {full} bytes of scratch"
                 ));
             }
-            let most = TARGET / full;
+            let most = target / full;
             for k in (most.saturating_sub(2)..=most).rev() {
-                let rest = TARGET - full * k;
+                let rest = target - full * k;
                 let mut sizes = vec![MAX_TRIS; k as usize];
                 if rest == 0 {
                 } else if let Some(b) = fit(rest) {
@@ -2444,7 +2458,7 @@ kernel void main_cs(
                     return Ok(sizes);
                 }
             }
-            Err(format!("no build sizes fill {TARGET} bytes exactly"))
+            Err(format!("no build sizes fill {target} bytes exactly"))
         };
         let sizes = match plan() {
             Ok(sizes) => sizes,
@@ -2454,9 +2468,9 @@ kernel void main_cs(
                 return;
             }
         };
-        assert_eq!(sizes.iter().map(|&t| range(t)).sum::<u64>(), TARGET);
+        assert_eq!(sizes.iter().map(|&t| range(t)).sum::<u64>(), target);
         eprintln!(
-            "zero-scratch refit test: {} builds fill {TARGET} bytes",
+            "zero-scratch refit test: {} builds fill {target} bytes",
             sizes.len()
         );
 

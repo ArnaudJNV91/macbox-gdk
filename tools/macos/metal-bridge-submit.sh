@@ -5145,8 +5145,8 @@ static void ensure_rt_queue(void)
 /* MACBOX_METAL_RT_SCRATCH_PER_JOB=1 (experimental, default off): each build of a
  * BLAS batch gets its own scratch range instead of all sharing offset 0, so
  * Metal can run them side by side rather than one after another. The ranges of
- * one batch may add up to 64 MiB; above that, or with the switch off, every
- * build uses offset 0 as before. This caps the ranges, not the memory: a single
+ * one batch may add up to rt_scratch_per_job_cap(); above that, or with the
+ * switch off, every build uses offset 0 as before. This caps the ranges, not the memory: a single
  * larger build still grows the buffer, and a replaced buffer lives until the
  * batches that use it complete. */
 static int rt_scratch_per_job(void)
@@ -5157,6 +5157,37 @@ static int rt_scratch_per_job(void)
         const char *e = getenv("MACBOX_METAL_RT_SCRATCH_PER_JOB");
         v = (e && strcmp(e, "1") == 0) ? 1 : 0;
         atomic_store_explicit(&on, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+/* Cap in MiB on the summed scratch ranges of one batch, from the GPU working
+ * set `ws` in bytes and the text of MACBOX_METAL_RT_SCRATCH_PER_JOB_MIB:
+ * 16 up to 12 GiB, 32 up to 20 GiB (the compact-heap tier, e.g. a 24 GB Mac),
+ * 64 above or when the working set is unknown; an override of 1..256 wins. */
+static u64 rt_scratch_cap_mib(u64 ws, const char *e)
+{
+    u64 v = (ws && ws <= (12ULL << 30)) ? 16 : (ws && ws <= (20ULL << 30)) ? 32 : 64;
+    if (e) {
+        long m = strtol(e, NULL, 10);
+        if (m >= 1 && m <= 256) v = (u64)m;
+    }
+    return v;
+}
+
+/* With the switch on, the summed scratch ranges of one batch may not exceed
+ * this; a larger batch shares offset 0, as without the switch. The scratch
+ * buffer only grows, so this bounds what the switch adds to it. Worked out on
+ * first use and kept in an atomic; concurrent first calls compute the same
+ * value. */
+static u64 rt_scratch_per_job_cap(void)
+{
+    static _Atomic u64 cap;
+    u64 v = atomic_load_explicit(&cap, memory_order_relaxed);
+    if (!v) {
+        u64 ws = device ? (u64)device.recommendedMaxWorkingSetSize : 0;
+        v = rt_scratch_cap_mib(ws, getenv("MACBOX_METAL_RT_SCRATCH_PER_JOB_MIB")) << 20;
+        atomic_store_explicit(&cap, v, memory_order_relaxed);
     }
     return v;
 }
@@ -5443,7 +5474,7 @@ static NTSTATUS rt_build(void *p)
                 free(scratch_offs);
                 return 0;
             }
-            int per_job = scratch_offs && scratch_total <= (64ULL << 20);
+            int per_job = scratch_offs && scratch_total <= rt_scratch_per_job_cap();
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
             if (any_new) commit_residency_rt();
             id<MTLBuffer> scratch = ensure_rt_scratch(0, per_job ? scratch_total : max_scratch);

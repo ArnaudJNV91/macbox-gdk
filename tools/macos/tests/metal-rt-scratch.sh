@@ -12,7 +12,7 @@ trap 'rm -rf "$tmp"' EXIT
 #include <stdlib.h>
 typedef uint64_t u64;
 SRC
-    sed -n '/^static u64 rt_scratch_place(/,/^}/p' "$root/metal-bridge-submit.sh"
+    sed -n '/^static u64 rt_scratch_cap_mib(/,/^}/p; /^static u64 rt_scratch_place(/,/^}/p' "$root/metal-bridge-submit.sh"
     cat <<'SRC'
 /* Lays `sizes` out in order and checks what Metal requires of each build:
  * an offset inside the buffer, aligned to 256 bytes, and a range that does not
@@ -73,6 +73,25 @@ int main(void)
     for (int i = 0; i < 31; i++) big[i] = 2434048;
     big[31] = 0;
     check(big, 32);
+
+    /* Cap tiers from the working set, and the override. */
+    const u64 gib = 1ULL << 30;
+    assert(rt_scratch_cap_mib(0, NULL) == 64);
+    assert(rt_scratch_cap_mib(8 * gib, NULL) == 16);
+    assert(rt_scratch_cap_mib(12 * gib, NULL) == 16);
+    assert(rt_scratch_cap_mib(12 * gib + 1, NULL) == 32);
+    assert(rt_scratch_cap_mib(18186ULL << 20, NULL) == 32); /* base M5, 24 GB: 18,186 MiB */
+    assert(rt_scratch_cap_mib(20 * gib, NULL) == 32);
+    assert(rt_scratch_cap_mib(20 * gib + 1, NULL) == 64);
+    assert(rt_scratch_cap_mib(48 * gib, NULL) == 64);
+    assert(rt_scratch_cap_mib(18186ULL << 20, "8") == 8);
+    assert(rt_scratch_cap_mib(18186ULL << 20, "1") == 1);
+    assert(rt_scratch_cap_mib(18186ULL << 20, "256") == 256);
+    assert(rt_scratch_cap_mib(18186ULL << 20, "0") == 32);
+    assert(rt_scratch_cap_mib(18186ULL << 20, "257") == 32);
+    assert(rt_scratch_cap_mib(18186ULL << 20, "-4") == 32);
+    assert(rt_scratch_cap_mib(18186ULL << 20, "abc") == 32);
+    assert(rt_scratch_cap_mib(18186ULL << 20, "") == 32);
     return 0;
 }
 SRC
