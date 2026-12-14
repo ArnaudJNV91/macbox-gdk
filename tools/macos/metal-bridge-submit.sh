@@ -5161,6 +5161,18 @@ static int rt_scratch_per_job(void)
     return v;
 }
 
+/* Lays one job of a BLAS batch out in the scratch buffer: returns its offset
+ * and moves *total past its range, rounded up to 256 bytes. A job that needs
+ * no scratch (a refit on the M5 we tested) gets offset 0, so it never starts at
+ * the end of a buffer that its batch fills exactly. Checked without a GPU by
+ * tools/macos/tests/metal-rt-scratch.sh. */
+static u64 rt_scratch_place(u64 *total, u64 scratch_sz)
+{
+    u64 off = scratch_sz ? *total : 0;
+    *total += (scratch_sz + 255) & ~255ULL;
+    return off;
+}
+
 static id<MTLBuffer> ensure_rt_scratch(int is_tlas, u64 need)
 {
     if (need < 256) need = 256;
@@ -5421,10 +5433,7 @@ static NTSTATUS rt_build(void *p)
                 if (jobs[i].flags & (2 | 8)) any_dynamic = 1;
                 if (do_refit) any_refit = 1;
                 refits[valid_n] = (uint8_t)do_refit;
-                if (scratch_offs) {
-                    scratch_offs[valid_n] = scratch_total;
-                    scratch_total += (scratch_sz + 255) & ~255ULL;
-                }
+                if (scratch_offs) scratch_offs[valid_n] = rt_scratch_place(&scratch_total, scratch_sz);
                 valid_n++;
                 [descs addObject:desc];
                 [asses addObject:as];

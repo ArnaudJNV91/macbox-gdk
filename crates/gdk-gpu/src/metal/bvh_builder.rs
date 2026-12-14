@@ -2340,6 +2340,171 @@ kernel void main_cs(
         tracer.release(m);
     }
 
+    /// With `MACBOX_METAL_RT_SCRATCH_PER_JOB=1`, a refit that needs no scratch
+    /// and comes last in a batch whose builds fill the scratch buffer exactly
+    /// must not get the end of the buffer as its offset: Metal validation
+    /// (`MTL_DEBUG_LAYER=1`) rejects an offset equal to the buffer length.
+    /// It skips, saying why, when this GPU gives the refit scratch (the M5 we
+    /// tested gives it none) or when no build sizes fill the target exactly.
+    /// The buffer only grows, so the edge is reached only while it is at most
+    /// the target long: alone, or after the other batch test. The offset rule
+    /// itself is checked without a GPU by `tools/macos/tests/metal-rt-scratch.sh`.
+    #[test]
+    fn batched_zero_scratch_refit_stays_inside_the_scratch_buffer() {
+        let Some(m) = crate::metal::metal() else {
+            return;
+        };
+        if !m.supports_raytracing() {
+            return;
+        }
+        const MAX_TRIS: usize = 60_000;
+        const TARGET: u64 = 16 << 20;
+        // One strip of triangles; every build reads a prefix of it.
+        let mut v: Vec<[f32; 3]> = Vec::with_capacity(MAX_TRIS * 3);
+        for t in 0..MAX_TRIS {
+            let x = (t % 500) as f32 * 0.01;
+            let y = (t / 500) as f32 * 0.01;
+            v.extend_from_slice(&[[x, y, 0.0], [x + 0.01, y, 0.0], [x, y + 0.01, 0.0]]);
+        }
+        let bytes = std::mem::size_of_val(&v[..]);
+        let buf = m.new_buffer(bytes).expect("vertex buffer");
+        // SAFETY: `buf` holds `bytes` bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(v.as_ptr().cast::<u8>(), buf.cpu as *mut u8, bytes)
+        };
+        let geom = |tris: usize| RtGeomDesc {
+            vertex_buf: buf.handle,
+            vertex_stride: 12,
+            vertex_count: (tris * 3) as u64,
+            opaque: 1,
+            ..Default::default()
+        };
+        // The BLAS to refit; the case only exists if its refit needs no scratch.
+        let small = [geom(64)];
+        let refit_scratch = m
+            .rt_prebuild_blas(&small, true)
+            .expect("prebuild")
+            .update_scratch;
+        // Build scratch rounded up to 256 bytes, as the batch path lays it out.
+        let range = |tris: usize| {
+            let s = m
+                .rt_prebuild_blas(&[geom(tris)], false)
+                .expect("prebuild")
+                .build_scratch;
+            (s + 255) & !255
+        };
+        // Smallest triangle count whose range is exactly `want`, if any.
+        let fit = |want: u64| -> Option<usize> {
+            if range(MAX_TRIS) < want {
+                return None;
+            }
+            let (mut lo, mut hi) = (1usize, MAX_TRIS);
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                if range(mid) < want {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            (range(lo) == want).then_some(lo)
+        };
+        // Full builds, then at most two that bring the total to exactly TARGET.
+        let plan = || -> Result<Vec<usize>, String> {
+            if refit_scratch != 0 {
+                return Err(format!(
+                    "a refit needs {refit_scratch} bytes of scratch on this GPU"
+                ));
+            }
+            let full = range(MAX_TRIS);
+            if full == 0 || full > TARGET {
+                return Err(format!(
+                    "a build of {MAX_TRIS} triangles needs {full} bytes of scratch"
+                ));
+            }
+            let most = TARGET / full;
+            for k in (most.saturating_sub(2)..=most).rev() {
+                let rest = TARGET - full * k;
+                let mut sizes = vec![MAX_TRIS; k as usize];
+                if rest == 0 {
+                } else if let Some(b) = fit(rest) {
+                    sizes.push(b);
+                } else if let Some(pair) = (1..MAX_TRIS).step_by(97).find_map(|a| {
+                    let ra = range(a);
+                    if ra >= rest {
+                        return None;
+                    }
+                    fit(rest - ra).map(|b| [a, b])
+                }) {
+                    sizes.extend(pair);
+                } else {
+                    continue;
+                }
+                if !sizes.is_empty() && sizes.len() < 32 {
+                    return Ok(sizes);
+                }
+            }
+            Err(format!("no build sizes fill {TARGET} bytes exactly"))
+        };
+        let sizes = match plan() {
+            Ok(sizes) => sizes,
+            Err(why) => {
+                eprintln!("zero-scratch refit test skipped: {why}");
+                m.release(buf.handle);
+                return;
+            }
+        };
+        assert_eq!(sizes.iter().map(|&t| range(t)).sum::<u64>(), TARGET);
+        eprintln!(
+            "zero-scratch refit test: {} builds fill {TARGET} bytes",
+            sizes.len()
+        );
+
+        // The BLAS to refit, built on its own with refits allowed.
+        let mut first = [RtBlasJob {
+            geoms_ptr: small.as_ptr() as u64,
+            geom_count: 1,
+            flags: 2,
+            ..Default::default()
+        }];
+        let serial = m
+            .rt_build_blas_batch(&mut first, false)
+            .expect("first build");
+        m.rt_wait_blas(serial);
+        assert!(
+            first[0].ok != 0 && first[0].handle != 0,
+            "first build failed"
+        );
+
+        let geoms: Vec<[RtGeomDesc; 1]> = sizes.iter().map(|&t| [geom(t)]).collect();
+        let mut jobs: Vec<RtBlasJob> = geoms
+            .iter()
+            .map(|g| RtBlasJob {
+                geoms_ptr: g.as_ptr() as u64,
+                geom_count: 1,
+                ..Default::default()
+            })
+            .collect();
+        jobs.push(RtBlasJob {
+            geoms_ptr: small.as_ptr() as u64,
+            geom_count: 1,
+            flags: 2 | 4,
+            handle: first[0].handle,
+            ..Default::default()
+        });
+        let serial = m.rt_build_blas_batch(&mut jobs, false).expect("batch");
+        m.rt_wait_blas(serial);
+        for (i, j) in jobs.iter().enumerate() {
+            assert!(j.ok != 0, "job {i} failed");
+        }
+        assert_eq!(jobs.last().map(|j| j.handle), Some(first[0].handle));
+        for j in &jobs[..jobs.len() - 1] {
+            m.release(j.handle);
+        }
+        m.release(first[0].handle);
+        m.release(buf.handle);
+    }
+
     /// `MACBOX_RT_BATCH_BENCH=1`: per-frame BLAS rebuilds through the bridge, as
     /// `flush_blas_batch` issues them (batches of 32, two vertex buffers per BLAS
     /// alternated frame to frame). Run once with and once without
