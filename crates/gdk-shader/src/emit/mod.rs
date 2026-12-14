@@ -1613,14 +1613,52 @@ fn emit_pruned(
     // Mac (`Options::halves_walk`): the program with its hand-overs opened
     // to every lane, where that makes it exact.
     if keep.is_none() {
-        if let Some(exact) = walk::exact(input, options) {
+        let mut tried = Tried::default();
+        if let Some(exact) = walk::exact(input, options, &mut tried) {
             return Ok(exact);
         }
-        if let Some(exact) = lockstep::exact(input, options) {
+        if let Some(exact) = lockstep::exact(input, options, &mut tried) {
             return Ok(exact);
         }
+        return tried.lower(input, options);
     }
     emit_form(input, options, keep)
+}
+
+/// The lowerings of one program as it stands, kept while [`emit_pruned`]
+/// looks for a form that is exact: the walk, the lockstep plan and the form
+/// kept in the end ask for it with the same options again, and a lowering
+/// depends on nothing but the program and its options.
+#[derive(Default)]
+struct Tried(Vec<Lowering>);
+
+struct Lowering {
+    options: Options,
+    made: Result<HostShader, ShaderError>,
+    /// What [`halves_order_sites`] gives after it.
+    order: Option<[u32; 2]>,
+}
+
+impl Tried {
+    /// [`emit_form`] of `input`, the same program in every call. One made
+    /// before leaves nothing with [`lower::exchanges_wanted`] and
+    /// [`lower::half_local_reads`]: under those, ask for new options.
+    fn lower(&mut self, input: &EmitInput<'_>, options: Options) -> Result<HostShader, ShaderError> {
+        #[cfg(test)]
+        if FORGET.get() {
+            self.0.clear();
+        }
+        if let Some(kept) = self.0.iter().find(|l| l.options == options) {
+            // As if it were the translation made last.
+            lower::set_halves_order(kept.order);
+            return kept.made.clone();
+        }
+        let made = emit_form(input, options, None);
+        let order = lower::take_halves_order();
+        lower::set_halves_order(order);
+        self.0.push(Lowering { options, made: made.clone(), order });
+        made
+    }
 }
 
 /// [`emit_pruned`] of the program as `input` has it.
@@ -1632,12 +1670,22 @@ fn emit_form(
     emit_form_with(input, options, keep, None)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests: the lowerings [`emit_form_with`] made on this thread.
+    static FORMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Tests: a program is lowered again each time it is asked for.
+    static FORGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 fn emit_form_with(
     input: &EmitInput<'_>,
     options: Options,
     keep: Option<&lower::KeptOutputs>,
     lockstep: Option<&lockstep::Plan>,
 ) -> Result<HostShader, ShaderError> {
+    #[cfg(test)]
+    FORMS.set(FORMS.get() + 1);
     let EmitInput {
         c,
         native,

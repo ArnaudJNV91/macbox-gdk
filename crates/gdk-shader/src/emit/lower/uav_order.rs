@@ -97,6 +97,11 @@ pub(crate) fn take_halves_order() -> Option<[u32; 2]> {
     FOUND.take()
 }
 
+/// Puts back what [`take_halves_order`] gave, for a translation used again.
+pub(crate) fn set_halves_order(found: Option<[u32; 2]>) {
+    FOUND.set(found);
+}
+
 /// Notes what a translation found, for [`take_halves_order`].
 pub(super) fn note(order: Option<&Order>) {
     FOUND.set(order.filter(|o| o.needed()).map(|o| {

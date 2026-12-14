@@ -122,7 +122,7 @@ pub(crate) struct Plan {
 /// `input`'s program translated with single-console-wave regions lowered in
 /// group lockstep, if that makes every cross-half read and intra-wave LDS
 /// access exact; `None` otherwise.
-pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShader> {
+pub(super) fn exact(input: &EmitInput<'_>, options: Options, tried: &mut Tried) -> Option<HostShader> {
     let native = input.native;
     if !(options.halves_whole_wave
         && options.halves_walk
@@ -151,7 +151,7 @@ pub(super) fn exact(input: &EmitInput<'_>, options: Options) -> Option<HostShade
         ..options
     };
 
-    if emit_form_with(input, strict_opts(false), None, None).is_ok() {
+    if tried.lower(input, strict_opts(false)).is_ok() {
         return None;
     }
 

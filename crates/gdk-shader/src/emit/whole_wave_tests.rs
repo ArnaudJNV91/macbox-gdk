@@ -659,6 +659,95 @@ fn metal_source_is_made_only_when_asked_for() {
     }
 }
 
+/// A UAV store, then a load of it, with no barrier between: what
+/// [`super::halves_order_sites`] notes.
+fn store_then_load() -> Vec<u32> {
+    let mut w = start();
+    w.extend([0xE030_1000, 0x800A_0410]); // buffer_load_dword v4, v16, s[40:43], 0 offen
+    w.push(0xBF8C_3F70); // s_waitcnt vmcnt(0)
+    w.extend(store(4, 4));
+    w.push(S_ENDPGM);
+    w
+}
+
+/// A lowering used again leaves what it found, as the translation made last.
+#[test]
+fn a_lowering_used_again_leaves_its_halves_order() {
+    let n = native(&store_then_load(), 64, 0);
+    let bytes = crate::dxbc::build(&[]);
+    let c = &crate::dxbc::Container::parse(&bytes).expect("an empty container");
+    let p = &ir::build(&n.code, n.wave64, n.vgprs).expect("ir::build");
+    let st = &structure::structure(p).expect("structure");
+    let res = &resource::track(p, &n.layout, n.stage, Some(st)).expect("track");
+    let io = &io::raise(p, &n).expect("io::raise");
+    let input = super::EmitInput { c, native: &n, p, st, io, res };
+    let mut tried = super::Tried::default();
+    super::FORMS.set(0);
+    let first = tried.lower(&input, run_sh()).expect("translates");
+    let found = super::halves_order_sites();
+    assert_eq!(found, Some([1, 0]));
+    let again = tried.lower(&input, run_sh()).expect("translates");
+    assert_eq!(super::halves_order_sites(), found);
+    assert!(again == first, "another translation");
+    assert_eq!(super::FORMS.get(), 1, "lowered again");
+}
+
+/// A program is lowered once for each set of options it is tried with, and
+/// comes out as it does when every try lowers it again.
+#[test]
+fn a_program_is_lowered_once_for_each_set_of_options() {
+    let mut plain = start();
+    plain.extend(store(0, 0));
+    plain.push(S_ENDPGM);
+    // With run.sh's settings and 64 threads: the lowerings left, and those
+    // made when none is kept.
+    let programs = [
+        ("plain", plain, Some((2, 3))),
+        ("store, then load", store_then_load(), Some((2, 3))),
+        ("append", append(), None),
+        ("append in an if", append_in_an_if(), None),
+        ("if", in_an_if(), None),
+        ("loop", in_a_loop(), None),
+        ("read after", whole_wave_value_read_after(), None),
+    ];
+    let base = run_sh();
+    let settings = [
+        ("run.sh", base),
+        ("paired", super::Options { paired_waves: true, ..base }),
+        ("no half-local reads", super::Options { halves_local: false, ..base }),
+        ("no shared LDS", super::Options { halves_shared_lds: false, ..base }),
+        ("no LDS part", super::Options { halves_whole_wave_no_lds: true, ..base }),
+        ("no whole wave", super::Options { halves_whole_wave: false, ..base }),
+        ("no walk", super::Options { halves_walk: false, ..base }),
+        ("one wave64", super::Options { host_wave32: false, ..base }),
+        ("none", super::Options::default()),
+    ];
+    for (what, words, lowerings) in &programs {
+        for threads in [32, 64, 128] {
+            for (setting, options) in settings {
+                let run = |forget| {
+                    let _ = (super::halves_order_sites(), super::walk_partial_kept());
+                    super::FORGET.set(forget);
+                    super::FORMS.set(0);
+                    let made = emitted(words, threads, options);
+                    super::FORGET.set(false);
+                    let noted = (super::halves_order_sites(), super::walk_partial_kept());
+                    (made, noted, super::FORMS.get())
+                };
+                let (want, want_noted, before) = run(true);
+                let (got, noted, after) = run(false);
+                let case = format!("{what}, {threads} threads, {setting}");
+                assert!(got == want, "{case}: another translation");
+                assert_eq!(noted, want_noted, "{case}");
+                assert!(after <= before, "{case}: {before} -> {after}");
+                if let (Some(n), "run.sh", 64) = (lowerings, setting, threads) {
+                    assert_eq!((after, before), *n, "{case}");
+                }
+            }
+        }
+    }
+}
+
 /// The rule [`slot_problems`] checks, on slots the GPU cannot give.
 #[test]
 fn slot_problems_finds_overlaps_and_holes() {
