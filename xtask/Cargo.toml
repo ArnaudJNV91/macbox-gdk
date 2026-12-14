@@ -10,10 +10,9 @@ publish.workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
-walkdir.workspace = true
-
-[dev-dependencies]
+gdk-core.workspace = true
 tempfile.workspace = true
+walkdir.workspace = true
 
 [lints]
 workspace = true

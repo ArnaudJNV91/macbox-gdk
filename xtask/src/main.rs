@@ -1,5 +1,6 @@
 //! Repository maintenance. Run with `cargo xtask <command>`.
 
+mod early_pipelines;
 mod gdk_slots;
 mod policy;
 mod report_lint;
@@ -32,6 +33,15 @@ enum Cmd {
         /// The text to check; stdin when omitted.
         file: Option<PathBuf>,
     },
+    /// Merge early-pipelines.txt snapshots from the same title and build.
+    MergeEarlyPipelines {
+        /// New list outside the repository. Existing files are never replaced.
+        #[arg(long)]
+        output: PathBuf,
+        /// Input lists in priority order, starting with the preferred list.
+        #[arg(required = true, num_args = 2..)]
+        inputs: Vec<PathBuf>,
+    },
     /// Point git at .githooks/ so every commit runs the policy check.
     InstallHooks,
     /// List the title's 256-bit stores for `MACBOX_PATCH_WIDE` (macOS):
@@ -53,6 +63,7 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Policy { staged } => policy::run(&root, staged),
         Cmd::ReportLint { file } => report_lint::run(file.as_deref()),
+        Cmd::MergeEarlyPipelines { output, inputs } => early_pipelines::run(&inputs, &output),
         Cmd::WideStores { image } => wide_stores::run(&image),
         Cmd::GdkSlots { header } => gdk_slots::run(&root, &header),
         Cmd::InstallHooks => {
