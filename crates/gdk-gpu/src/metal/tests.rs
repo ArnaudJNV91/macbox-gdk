@@ -21,6 +21,50 @@ fn bridge(test: &str) -> Option<&'static Metal> {
     m
 }
 
+/// `Metal::wait` returning `>= serial` is what callers release that
+/// submission's resources on. Command buffers are unretained, so Metal
+/// requires them alive until it has completed the command buffer (its
+/// completion handler, which publishes `COMPLETED`), not only until the GPU
+/// signalled the serial's event. Each round releases its 64 KiB buffer right
+/// after the wait, as callers do; with `MTL_DEBUG_LAYER=1` an early return
+/// also shows as "destroyed while still required to be alive by the command
+/// buffer".
+#[test]
+fn wait_returns_only_once_metal_completed_the_command_buffer() {
+    let Some(m) = bridge("wait_returns_only_once_metal_completed_the_command_buffer") else {
+        return;
+    };
+    const ROUNDS: usize = 256;
+    let mut early = 0usize;
+    let mut micros = Vec::with_capacity(ROUNDS);
+    for round in 0..ROUNDS {
+        let buf = m.new_buffer(65536).expect("buffer");
+        let mut s = Stream::default();
+        s.clear_uav(0, buf.handle, 0, 16 | (2 << 32), 0, [round as u32, 0, 0, 0]);
+        let started = Instant::now();
+        let serial = m.submit(&mut s).expect("submit");
+        assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "round {round}: wait timed out");
+        micros.push(started.elapsed().as_micros() as u64);
+        // The word the completion handlers publish, not `completed()`, which
+        // may also count what a wait saw signalled.
+        if COMPLETED.load(std::sync::atomic::Ordering::Acquire) < serial {
+            early += 1;
+        }
+        m.release(buf.handle);
+    }
+    micros.sort_unstable();
+    let at = |q: usize| micros[(ROUNDS * q / 100).min(ROUNDS - 1)];
+    println!(
+        "wait_returns_only_once_metal_completed_the_command_buffer: {early}/{ROUNDS} waits returned before completion; \
+         submit+wait us p50={} p95={} p99={} max={}",
+        at(50),
+        at(95),
+        at(99),
+        micros[ROUNDS - 1]
+    );
+    assert_eq!(early, 0, "{early} of {ROUNDS} waits returned before Metal completed the command buffer");
+}
+
 #[test]
 fn native_rumble_boost_preserves_silence_and_caps_full_strength() {
     assert_eq!(native_rumble_speed(0), 0);
