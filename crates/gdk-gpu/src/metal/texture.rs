@@ -2955,6 +2955,35 @@ fn make(memory: usize, desc: &ResourceDesc, more: u64, min_mip: u32) -> Option<M
     })
 }
 
+// Keep dirty writes as half-open page runs until hashing, rather than
+// collecting and sorting an index for every touched page.
+fn merge_dirty_page_runs(runs: &mut Vec<(usize, usize)>) {
+    if runs.len() < 2 {
+        return;
+    }
+    runs.sort_unstable();
+    let mut last = 0;
+    for i in 1..runs.len() {
+        let (lo, hi) = runs[i];
+        if lo <= runs[last].1 {
+            runs[last].1 = runs[last].1.max(hi);
+        } else {
+            last += 1;
+            runs[last] = (lo, hi);
+        }
+    }
+    runs.truncate(last + 1);
+}
+
+fn dirty_page_run(a: usize, b: usize, page: usize, first_page: usize, num_pages: usize) -> Option<(usize, usize)> {
+    if a >= b {
+        return None;
+    }
+    let lo = (a / page).saturating_sub(first_page);
+    let hi = b.div_ceil(page).saturating_sub(first_page).min(num_pages);
+    (lo < hi).then_some((lo, hi))
+}
+
 impl MetalTexture {
     #[inline]
     pub(crate) fn is_evicted(&self) -> bool {
@@ -4553,7 +4582,7 @@ impl MetalTexture {
                 fm::add(C::FirstTrimLevels, u64::from(p.from));
             }
         }
-        let mut pre_dirty_pis: Vec<usize> = Vec::new();
+        let mut dirty_runs = Vec::new();
         let mut need_unhashed = false;
         if is_tracked {
             for &(f, e) in copy {
@@ -4597,21 +4626,13 @@ impl MetalTexture {
                     for &(f, e) in copy.iter().chain(zero) {
                         let a = f.max(clamp_lo);
                         let b = e.min(clamp_hi);
-                        if a >= b {
-                            continue;
-                        }
-                        let lo = a / page;
-                        let hi = b.div_ceil(page);
-                        for p in lo..hi {
-                            if p >= first_page && p - first_page < num_pages {
-                                pre_dirty_pis.push(p - first_page);
-                            }
+                        if let Some(run) = dirty_page_run(a, b, page, first_page, num_pages) {
+                            dirty_runs.push(run);
                         }
                     }
-                    pre_dirty_pis.sort_unstable();
-                    pre_dirty_pis.dedup();
+                    merge_dirty_page_runs(&mut dirty_runs);
                 }
-                if pre_dirty_pis.is_empty() && !need_unhashed {
+                if dirty_runs.is_empty() && !need_unhashed {
                     self.uploading.store(false, Ordering::Release);
                     return;
                 }
@@ -4672,9 +4693,9 @@ impl MetalTexture {
             // On re-uploads, hash each touched 64 KiB page slice directly (for
             // direct reservations) or via L1-hot `PAGE_SCRATCH` first so
             // false-dirty and unchanged re-faults skip `TILED`, detiling and blits.
-            let real_changed: Vec<(usize, usize)> = if tried && !pre_dirty_pis.is_empty() {
+            let real_changed: Vec<(usize, usize)> = if tried && !dirty_runs.is_empty() {
                 if in_direct_res {
-                    for &pi in &pre_dirty_pis {
+                    for pi in dirty_runs.iter().flat_map(|&(lo, hi)| lo..hi) {
                         let p = first_page + pi;
                         let (off_lo, off_hi) = page_range(pi);
                         if off_lo >= off_hi {
@@ -4701,7 +4722,7 @@ impl MetalTexture {
                         if scratch.len() < page {
                             scratch.resize(page, 0);
                         }
-                        for &pi in &pre_dirty_pis {
+                        for pi in dirty_runs.iter().flat_map(|&(lo, hi)| lo..hi) {
                             let p = first_page + pi;
                             let (off_lo, off_hi) = page_range(pi);
                             if off_lo >= off_hi {
@@ -5401,6 +5422,28 @@ pub(crate) fn test_done(t: &Arc<MetalTexture>) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn dirty_page_runs_match_the_sorted_page_union() {
+        const PAGE: usize = 64;
+        for n in 0..64 {
+            let mut runs = Vec::new();
+            let mut reference = Vec::new();
+            for i in 0..n {
+                let a = (i * 59 + n * 31) % 997;
+                let b = a + (i * 7) % 211;
+                if a < b {
+                    reference.extend((a / PAGE..b.div_ceil(PAGE)).filter(|p| (2..12).contains(p)).map(|p| p - 2));
+                }
+                runs.extend(super::dirty_page_run(a, b, PAGE, 2, 10));
+            }
+            reference.sort_unstable();
+            reference.dedup();
+            super::merge_dirty_page_runs(&mut runs);
+            assert!(runs.windows(2).all(|w| w[0].1 < w[1].0));
+            assert_eq!(runs.into_iter().flat_map(|(a, b)| a..b).collect::<Vec<_>>(), reference);
+        }
+    }
     use super::*;
 
     #[test]
