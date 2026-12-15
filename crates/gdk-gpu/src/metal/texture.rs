@@ -3362,66 +3362,70 @@ fn subresource_spans(layout: &gdk_formats::texture::Layout, slices: u32, mips: u
 
 const HASH_PRIME: u64 = 0x0100_0000_01b3;
 
-/// Four independent lanes let the CPU hash a 32-byte block in parallel.
+/// Bytes of one block, a word for each lane.
+const HASH_BLOCK: usize = 64;
+
+/// Eight independent lanes: a lane's multiply must finish before its next
+/// starts, so four lanes left the CPU's multiplier idle part of the time.
 struct ContentHash {
-    lanes: [u64; 4],
+    lanes: [u64; HASH_BLOCK / 8],
     nonzero: u64,
 }
 
 impl ContentHash {
     fn new() -> Self {
         Self {
-            lanes: [0xcbf2_9ce4_8422_2325, 0xaf63_dc4c_8601_ec8c, 0x9e37_79b9_7f4a_7c15, 0x517c_c1b7_2722_0a95],
+            lanes: [
+                0xcbf2_9ce4_8422_2325,
+                0xaf63_dc4c_8601_ec8c,
+                0x9e37_79b9_7f4a_7c15,
+                0x517c_c1b7_2722_0a95,
+                0x2545_f491_4f6c_dd1d,
+                0x6a09_e667_f3bc_c908,
+                0xbb67_ae85_84ca_a73b,
+                0x3c6e_f372_fe94_f82b,
+            ],
             nonzero: 0,
         }
     }
 
     #[inline(always)]
-    fn block(&mut self, words: [u64; 4]) {
-        let [w0, w1, w2, w3] = words;
-        self.nonzero |= w0 | w1 | w2 | w3;
-        self.lanes[0] = (self.lanes[0] ^ w0).wrapping_mul(HASH_PRIME);
-        self.lanes[1] = (self.lanes[1] ^ w1).wrapping_mul(HASH_PRIME);
-        self.lanes[2] = (self.lanes[2] ^ w2).wrapping_mul(HASH_PRIME);
-        self.lanes[3] = (self.lanes[3] ^ w3).wrapping_mul(HASH_PRIME);
-    }
-
-    /// Hash full blocks, returning the remaining 0–31 bytes.
-    fn blocks<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
-        let mut blocks = bytes.chunks_exact(32);
-        for b in &mut blocks {
-            self.block(hash_words(b));
+    fn block(&mut self, block: &[u8; HASH_BLOCK]) {
+        for (lane, word) in self.lanes.iter_mut().zip(block.as_chunks::<8>().0) {
+            let word = u64::from_le_bytes(*word);
+            self.nonzero |= word;
+            *lane = (*lane ^ word).wrapping_mul(HASH_PRIME);
         }
-        blocks.remainder()
     }
 
-    /// Finish after full 32-byte blocks, including the remaining 0–31 bytes.
+    /// Hash full blocks, returning the remaining 0–63 bytes.
+    fn blocks<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
+        let (blocks, rest) = bytes.as_chunks::<HASH_BLOCK>();
+        for b in blocks {
+            self.block(b);
+        }
+        rest
+    }
+
+    /// Finish after full blocks, including the remaining 0–63 bytes.
     fn finish(self, remainder: &[u8]) -> u64 {
-        let [h0, h1, h2, h3] = self.lanes;
-        let mut h = ((h0 ^ h1.rotate_left(17)).wrapping_mul(HASH_PRIME) ^ h2.rotate_left(31)).wrapping_mul(HASH_PRIME) ^ h3.rotate_left(47);
+        let mut h = self.lanes[0];
+        for (i, lane) in self.lanes.iter().enumerate().skip(1) {
+            h = (h ^ lane.rotate_left(7 * i as u32)).wrapping_mul(HASH_PRIME);
+        }
         let mut nz = self.nonzero;
-        let mut tail = remainder.chunks_exact(8);
-        for c in &mut tail {
-            let w = u64::from_le_bytes(c.try_into().unwrap());
+        let (words, bytes) = remainder.as_chunks::<8>();
+        for w in words {
+            let w = u64::from_le_bytes(*w);
             nz |= w;
             h = (h ^ w).wrapping_mul(HASH_PRIME);
         }
-        for &b in tail.remainder() {
+        for &b in bytes {
             nz |= u64::from(b);
             h = (h ^ u64::from(b)).wrapping_mul(HASH_PRIME);
         }
         if nz == 0 { 1 } else { h | 4 }
     }
-}
-
-#[inline(always)]
-fn hash_words(b: &[u8]) -> [u64; 4] {
-    [
-        u64::from_le_bytes(b[0..8].try_into().unwrap()),
-        u64::from_le_bytes(b[8..16].try_into().unwrap()),
-        u64::from_le_bytes(b[16..24].try_into().unwrap()),
-        u64::from_le_bytes(b[24..32].try_into().unwrap()),
-    ]
 }
 
 fn hash_bytes_scalar(bytes: &[u8]) -> u64 {
@@ -3552,13 +3556,13 @@ unsafe fn hash_bytes_arm64_aes(bytes: &[u8]) -> u64 {
 }
 
 /// Computes [`hash_bytes`] over `sub_bytes` and simultaneously hashes each
-/// sorted, disjoint, 32-byte-aligned contained 64 KiB page slice `(pi, rel_lo, rel_hi)`
+/// sorted, disjoint, 64-byte-aligned contained 64 KiB page slice `(pi, rel_lo, rel_hi)`
 /// in a single linear memory pass (bit-for-bit identical to separate calls).
 fn hash_sub_and_pages(sub_bytes: &[u8], rel_pages: &[(usize, usize, usize)], page_out: &mut Vec<(usize, u64)>) -> u64 {
     if rel_pages.is_empty() {
         return hash_bytes(sub_bytes);
     }
-    let aligned = rel_pages.iter().all(|&(_, rlo, rhi)| (rlo & 31) == 0 && (rhi & 31) == 0 && rlo <= rhi && rhi <= sub_bytes.len());
+    let aligned = rel_pages.iter().all(|&(_, rlo, rhi)| rlo % HASH_BLOCK == 0 && rhi % HASH_BLOCK == 0 && rlo <= rhi && rhi <= sub_bytes.len());
     #[cfg(target_arch = "arm64ec")]
     let use_scalar_fused = aligned && !has_arm64_aes();
     #[cfg(not(target_arch = "arm64ec"))]
@@ -3581,10 +3585,11 @@ fn hash_sub_and_pages(sub_bytes: &[u8], rel_pages: &[(usize, usize, usize)], pag
     for &(pi, rlo, rhi) in rel_pages {
         state.blocks(&sub_bytes[pos..rlo]);
         let mut page = ContentHash::new();
-        for b in sub_bytes[rlo..rhi].chunks_exact(32) {
-            let words = hash_words(b);
-            state.block(words);
-            page.block(words);
+        // A stretch at a time that stays in the L1 cache: the lanes of both
+        // hashes at once do not fit x86-64's registers.
+        for part in sub_bytes[rlo..rhi].chunks(4096) {
+            state.blocks(part);
+            page.blocks(part);
         }
         page_out.push((pi, page.finish(&[])));
         pos = rhi;
@@ -5890,21 +5895,42 @@ mod tests {
         unsafe { VirtualFree(mem.cast(), 0, MEM_RELEASE) };
     }
 
+    /// Equal bytes give one hash, and one byte changed in any lane of a
+    /// block, in the words after the last block or in the bytes after those
+    /// gives another; zeros give 1 and nothing else gives 0 to 3.
+    #[test]
+    fn content_hash_sees_a_byte_change_anywhere() {
+        for n in [1, 7, 8, 63, 64, 65, 71, 72, 127, 128, 4096, crate::watch::PAGE] {
+            assert_eq!(hash_bytes(&vec![0u8; n]), 1);
+            let mut data: Vec<u8> = (0..n).map(|i| (i % 251) as u8 | 1).collect();
+            let h = hash_bytes(&data);
+            assert_ne!(h & 4, 0, "{n}");
+            for at in (0..n.min(192)).chain((0..n).step_by(n.div_ceil(97))).chain([n - 1]) {
+                data[at] ^= 0x10;
+                assert_ne!(hash_bytes(&data), h, "{n} bytes, byte {at} changed");
+                data[at] ^= 0x10;
+            }
+            assert_eq!(hash_bytes(&data), h);
+        }
+    }
+
     #[test]
     fn hash_sub_and_pages_matches_separate_hash_bytes_bit_for_bit() {
         // Fixed synthetic vectors cover block and tail boundaries, and ensure
         // that changing both hash paths cannot hide a change to the result.
         for (len, expected) in [
             (0, 1),
-            (1, 1181537219455954846),
-            (7, 17409497839925262661),
-            (8, 259032320513982878),
-            (31, 6928504508519350508),
-            (32, 8079650815716766143),
-            (33, 9636436505063681838),
-            (64, 7764700951687519692),
-            (65, 10600020780767016599),
-            (1025, 6719236548718197726),
+            (1, 17945837790116968214),
+            (7, 13614112100894534261),
+            (8, 10011027994714698006),
+            (31, 6997648752663239916),
+            (32, 9040244871790408823),
+            (33, 14677945786925369254),
+            (63, 14505170036101536468),
+            (64, 13006857598721782998),
+            (65, 11474717364439850133),
+            (128, 7670787014077490799),
+            (1025, 7751968216682784567),
         ] {
             let bytes: Vec<u8> = (0..len).map(|i| ((i * 37 + 1) & 255) as u8).collect();
             assert_eq!(hash_bytes_scalar(&bytes), expected, "scalar hash for {len} bytes");

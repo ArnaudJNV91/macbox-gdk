@@ -1415,6 +1415,21 @@ fn scan_changed_block(
     }
 }
 
+/// Whether `a` and `b` hold the same bytes, 256 a step. Slice `==` calls
+/// the C runtime's `memcmp`, on the Windows target Wine's, which compares
+/// 8 bytes a step.
+fn same_bytes(a: &[u8], b: &[u8]) -> bool {
+    const STEP: usize = 256;
+    let (x, x_rest) = a.as_chunks::<STEP>();
+    let (y, y_rest) = b.as_chunks::<STEP>();
+    a.len() == b.len()
+        && x.iter().zip(y).all(|(x, y)| {
+            let words = x.as_chunks::<8>().0.iter().zip(y.as_chunks::<8>().0);
+            words.fold(0, |differ, (x, y)| differ | (u64::from_ne_bytes(*x) ^ u64::from_ne_bytes(*y))) == 0
+        })
+        && x_rest == y_rest
+}
+
 /// The compare core of an untracked texture refresh: the runs of bytes
 /// that differ between `kept`, the bytes the memory last compared equal,
 /// and `fresh`, a chunk of it just read (`at` the chunk's offset in the
@@ -1436,11 +1451,11 @@ pub fn changed_runs(at: usize, kept: &mut [u8], fresh: &[u8], runs: &mut Vec<(us
     let mut outer = 0;
     while outer < n {
         let outer_end = (outer + OUTER).min(n);
-        if kept[outer..outer_end] != fresh[outer..outer_end] {
+        if !same_bytes(&kept[outer..outer_end], &fresh[outer..outer_end]) {
             let mut offset = outer;
             while offset < outer_end {
                 let end = (offset + INNER).min(outer_end);
-                if kept[offset..end] != fresh[offset..end] {
+                if !same_bytes(&kept[offset..end], &fresh[offset..end]) {
                     scan_changed_block(
                         at + offset,
                         &mut kept[offset..end],
@@ -1737,6 +1752,24 @@ mod tests {
             samples: 1,
             swizzle,
         }
+    }
+
+    /// One byte changed anywhere in a step, at a step's edges or in the
+    /// bytes after the last whole step, and lengths that differ.
+    #[test]
+    fn same_bytes_answers_as_slice_equality() {
+        let a: Vec<u8> = (0..70_000).map(|i| (i % 251) as u8).collect();
+        let mut b = a.clone();
+        for len in [0, 1, 7, 8, 255, 256, 257, 4096, 65_536, 70_000] {
+            assert!(same_bytes(&a[..len], &b[..len]), "{len}");
+            for at in (0..len.min(520)).chain([4095, 4096, 65_535, 65_536, 69_999]).filter(|&at| at < len) {
+                b[at] ^= 0x40;
+                assert!(!same_bytes(&a[..len], &b[..len]), "{len} bytes, byte {at} changed");
+                b[at] ^= 0x40;
+            }
+        }
+        assert!(!same_bytes(&a[..256], &b[..257]));
+        assert!(!same_bytes(&a[..257], &b[..256]));
     }
 
     /// The compare core of an untracked refresh: a chunk that compares
