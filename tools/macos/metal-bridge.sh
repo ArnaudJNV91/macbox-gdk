@@ -8108,6 +8108,17 @@ struct __attribute__((packed)) draw_info {
 };
 _Static_assert(sizeof(struct draw_info) == 24, "the converter's draw info is 24 bytes");
 
+// Seven command words set five independent states. A fresh encoder needs all five.
+static inline unsigned raster_changes(int valid, const u64 *prior, const u64 *next)
+{
+    if (!valid) return 31u;
+    return (prior[0] != next[0] ? 1u : 0u)
+         | (prior[1] != next[1] ? 2u : 0u)
+         | (prior[2] != next[2] ? 4u : 0u)
+         | ((prior[3] != next[3] || prior[4] != next[4] || prior[5] != next[5]) ? 8u : 0u)
+         | (prior[6] != next[6] ? 16u : 0u);
+}
+
 static float as_float(u64 bits)
 {
     uint32_t b = (uint32_t)bits;

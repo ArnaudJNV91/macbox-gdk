@@ -1905,14 +1905,16 @@ static NTSTATUS submit(void *p)
                 break;
             case K_RASTER:
                 if (len != 8 || !render) { ok = 0; break; }
-                if (!cur_has_raster || memcmp(cur_raster, o, sizeof(cur_raster)) != 0) {
+                {
+                    unsigned changed = raster_changes(cur_has_raster, cur_raster, o);
+                    if (!changed) break;
+                    if (changed & 1u) [render setCullMode:(MTLCullMode)o[0]];
+                    if (changed & 2u) [render setFrontFacingWinding:(MTLWinding)o[1]];
+                    if (changed & 4u) [render setTriangleFillMode:(MTLTriangleFillMode)o[2]];
+                    if (changed & 8u) [render setDepthBias:as_float(o[3]) slopeScale:as_float(o[4]) clamp:as_float(o[5])];
+                    if (changed & 16u) [render setDepthClipMode:(MTLDepthClipMode)o[6]];
                     memcpy(cur_raster, o, sizeof(cur_raster));
                     cur_has_raster = 1;
-                    [render setCullMode:(MTLCullMode)o[0]];
-                    [render setFrontFacingWinding:(MTLWinding)o[1]];
-                    [render setTriangleFillMode:(MTLTriangleFillMode)o[2]];
-                    [render setDepthBias:as_float(o[3]) slopeScale:as_float(o[4]) clamp:as_float(o[5])];
-                    [render setDepthClipMode:(MTLDepthClipMode)o[6]];
                 }
                 break;
             case K_VIEWPORTS: {
