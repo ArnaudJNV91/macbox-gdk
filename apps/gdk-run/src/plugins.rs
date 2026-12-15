@@ -270,6 +270,8 @@ pub struct LoadedPlugins {
     #[cfg(windows)]
     entries: Vec<LoadedPlugin>,
     #[cfg(windows)]
+    observer: Option<gdk_gpu::queue::PresentObserver>,
+    #[cfg(windows)]
     _api_keepalive: Option<Box<ApiKeepalive>>,
 }
 
@@ -294,6 +296,8 @@ impl LoadedPlugins {
             #[cfg(windows)]
             entries: Vec::new(),
             #[cfg(windows)]
+            observer: None,
+            #[cfg(windows)]
             _api_keepalive: None,
         }
     }
@@ -307,6 +311,8 @@ impl LoadedPlugins {
             unsafe extern "system" {
                 fn FreeLibrary(module: *mut c_void) -> i32;
             }
+            // Stop callbacks and wait for an in-flight call before shutdown or FreeLibrary.
+            drop(self.observer.take());
             for entry in self.entries.drain(..).rev() {
                 if let Some(shutdown_fn) = entry.shutdown {
                     tracing::debug!(plugin = %entry.path.display(), "calling macbox_plugin_shutdown");
@@ -401,6 +407,7 @@ pub fn load_and_init(
     }
 
     let mut entries = Vec::with_capacity(dlls.len());
+    let mut callbacks = Vec::new();
     for dll in dlls {
         let wide: Vec<u16> = dll
             .as_os_str()
@@ -432,6 +439,14 @@ pub fn load_and_init(
                 unsafe { std::mem::transmute(init_ptr) };
             // SAFETY: `keepalive.api` remains pinned in `LoadedPlugins` for the plugin's lifetime.
             unsafe { init_fn(&keepalive.api as *const MacboxPluginApi) };
+            // SAFETY: resolve the optional export only for initialized, live modules.
+            let ptr = unsafe { GetProcAddress(module, c"macbox_plugin_present".as_ptr()) };
+            if !ptr.is_null() {
+                // SAFETY: the documented export takes the title frame number by value.
+                callbacks.push(unsafe {
+                    std::mem::transmute::<*mut c_void, unsafe extern "C" fn(u64)>(ptr)
+                });
+            }
         }
         println!(
             "plugin         loaded {} ({})",
@@ -445,8 +460,23 @@ pub fn load_and_init(
         });
     }
 
+    let observer = if callbacks.is_empty() {
+        None
+    } else {
+        let token = gdk_gpu::queue::observe_presents(move |frame| {
+            for callback in &callbacks {
+                // SAFETY: shutdown drops the observer before unloading any module.
+                unsafe { callback(frame) };
+            }
+        });
+        if token.is_none() {
+            tracing::warn!("present observer already in use, plugin callbacks unavailable");
+        }
+        token
+    };
     LoadedPlugins {
         entries,
+        observer,
         _api_keepalive: Some(keepalive),
     }
 }

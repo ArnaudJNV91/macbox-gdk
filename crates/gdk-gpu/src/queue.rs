@@ -656,6 +656,69 @@ fn system_timestamp() -> u64 {
     0
 }
 
+/// A synchronous observer at the title's PresentX boundary. There is only
+/// one host per process. Dropping its token detaches it and waits for any
+/// in-flight call before the host may unload its plugins.
+#[must_use]
+pub struct PresentObserver(());
+
+type Observer = Box<dyn FnMut(u64) + Send>;
+static OBSERVER: std::sync::OnceLock<std::sync::Mutex<Option<Observer>>> =
+    std::sync::OnceLock::new();
+
+/// Returns None if another observer is installed. The callback runs on the
+/// presenting thread and must not re-enter PresentX or change registration.
+pub fn observe_presents(callback: impl FnMut(u64) + Send + 'static) -> Option<PresentObserver> {
+    let slot = OBSERVER.get_or_init(|| std::sync::Mutex::new(None));
+    let mut current = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if current.is_some() {
+        return None;
+    }
+    *current = Some(Box::new(callback));
+    Some(PresentObserver(()))
+}
+
+impl Drop for PresentObserver {
+    fn drop(&mut self) {
+        if let Some(slot) = OBSERVER.get() {
+            let removed = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+            drop(removed);
+        }
+    }
+}
+
+fn notify_present(frame: u64) {
+    if let Some(slot) = OBSERVER.get() {
+        let mut current = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(callback) = current.as_mut() {
+            callback(frame);
+        }
+    }
+}
+
+#[test]
+fn present_observer_detaches_before_unload() {
+    use std::sync::mpsc;
+    let (tx, rx) = mpsc::channel();
+    let (release, wait) = mpsc::channel();
+    let observer = observe_presents(move |frame| {
+        tx.send(frame).unwrap();
+        wait.recv().unwrap();
+    })
+    .unwrap();
+    assert!(observe_presents(|_| {}).is_none());
+    let worker = std::thread::spawn(|| notify_present(42));
+    assert_eq!(rx.recv().unwrap(), 42);
+    assert!(OBSERVER.get().unwrap().try_lock().is_err());
+    release.send(()).unwrap();
+    drop(observer);
+    worker.join().unwrap();
+    notify_present(43);
+    assert!(rx.try_recv().is_err());
+    let second = observe_presents(|_| {}).unwrap();
+    drop(second);
+}
+
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
@@ -878,6 +941,7 @@ extern "system" fn present(
     #[cfg(windows)]
     crate::host::present_ahead::settle_for_present(FRAMES.load(Ordering::Relaxed) + 1);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    notify_present(frame);
     // Publish the draw count alongside the frame number.
     #[cfg(windows)]
     note_last_frame(
