@@ -3653,6 +3653,8 @@ static NTSTATUS submit(void *p)
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rect_slot >= 0) rect_ring_serial[rect_slot] = serial;
         if (depth_slot >= 0) depth_ring_serial[depth_slot] = serial;
+        if (test_abandon_submit(1, sub_cb_committed))
+            [NSException raise:@"MacboxTestAbandon" format:@"test hook, serial %llu", serial];
         struct gprof_rec *recs_heap = NULL;
         if (gprof_sb && gprof_recs && gprof_rc > 0 && gprof_nsamp > 0) {
             recs_heap = gprof_recs;
@@ -3821,6 +3823,8 @@ static NTSTATUS submit(void *p)
             mark_serial_done(serial);
         }];
         attach_residency(commands);
+        if (test_abandon_submit(0, sub_cb_committed))
+            [NSException raise:@"MacboxTestAbandon" format:@"test hook, serial %llu", serial];
         DBG_MARK(9, at, 0, 0);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
         [commands commit];

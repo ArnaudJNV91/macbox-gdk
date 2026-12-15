@@ -213,6 +213,28 @@ static int order_release(u64 seq)
     [r commit];
     return bumped;
 }
+// Test patch only, not for merging: `MACBOX_METAL_TEST_ABANDON_SUBMIT=<n>[:early|:split]`
+// makes every n-th submission raise an NSException before its command buffer is
+// committed: just before the commit (default), right after it took its serial
+// (`early`), or before the commit only once part of it was committed (`split`).
+// Called under `submit_lock`.
+static int test_abandon_submit(int early, int part_committed)
+{
+    static int period = -1, mode;
+    static u64 seen;
+    if (period < 0) {
+        const char *s = getenv("MACBOX_METAL_TEST_ABANDON_SUBMIT");
+        period = s ? atoi(s) : 0;
+        if (period < 0) period = 0;
+        mode = (s && strstr(s, ":early")) ? 1 : (s && strstr(s, ":split")) ? 2 : 0;
+        if (period)
+            fprintf(stderr, "macbox_metal: TEST HOOK: every %d-th submission raises %s\n", period,
+                    mode == 1 ? "after taking its serial" : mode == 2 ? "before commit, once part of it was committed" : "before commit");
+    }
+    if (!period || early != (mode == 1) || (mode == 2 && !part_committed)) return 0;
+    return ++seen % (u64)period == 0;
+}
+
 static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, u64 *out_bumped, u64 *out_res);
 static void install_signal_teardown_once(void);
 static void gpu_error(NSError *e)

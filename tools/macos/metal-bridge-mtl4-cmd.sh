@@ -3487,6 +3487,8 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         if (tlab_slot >= 0) tlab4_serial[qid][tlab_slot] = serial;
         if (rect_slot >= 0) rect4_serial[qid][rect_slot] = serial;
         if (depth_slot >= 0) depth4_serial[qid][depth_slot] = serial;
+        if (test_abandon_submit(1, sub_cb_committed))
+            [NSException raise:@"MacboxTestAbandon" format:@"test hook, serial %llu", serial];
 
         if (gpu_dead()) {
             if (detile_overflow_requested) [detile_overflow endResidency];
@@ -3574,6 +3576,8 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
             dispatch_semaphore_signal(slot_sem);
         }];
 
+        if (test_abandon_submit(0, sub_cb_committed))
+            [NSException raise:@"MacboxTestAbandon" format:@"test hook, serial %llu", serial];
         mtl4_fence_armed[qid] = fence_armed;
         if (qid == 0) mtl4_rfence_armed = rfence_armed;
         mtl4_last_was_render[qid] = last_was_render;

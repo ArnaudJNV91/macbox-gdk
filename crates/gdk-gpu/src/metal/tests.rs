@@ -6973,3 +6973,119 @@ fn the_memory_budget_leaves_out_memory_wrapped_without_a_copy() {
     m.release(wrap.handle);
     drop(section);
 }
+
+/// Test patch only, not for merging. Needs the bridge's test hook
+/// `MACBOX_METAL_TEST_ABANDON_SUBMIT` (skipped without it): every n-th
+/// submission raises before its command buffer is committed. The submissions
+/// that went through must still complete: no wait may run out, and `COMPLETED`
+/// must pass every serial `submit` returned.
+#[test]
+fn abandoned_submissions_do_not_hold_back_later_ones() {
+    let Ok(hook) = std::env::var("MACBOX_METAL_TEST_ABANDON_SUBMIT") else {
+        println!("abandoned_submissions_do_not_hold_back_later_ones: SKIPPED (no MACBOX_METAL_TEST_ABANDON_SUBMIT)");
+        return;
+    };
+    let Some(m) = bridge("abandoned_submissions_do_not_hold_back_later_ones") else {
+        return;
+    };
+    let completed = || COMPLETED.load(std::sync::atomic::Ordering::Acquire);
+    // `:split` needs part of a submission committed before its last command
+    // buffer: a MetalFX temporal upscale between two clears.
+    let split = hook.contains(":split");
+    let tex = |format, width: u32, height: u32, usage| {
+        m.texture(TextureArgs {
+            kind: texture::kind::TWO,
+            format,
+            width: u64::from(width),
+            height: u64::from(height),
+            usage,
+            storage: 0,
+            ..Default::default()
+        })
+        .expect("texture")
+    };
+    let mfx = split.then(|| {
+        [
+            tex(format::mtl::RGBA16_FLOAT, 64, 64, 1),
+            tex(format::mtl::R32_FLOAT, 64, 64, 1),
+            tex(format::mtl::RG16_FLOAT, 64, 64, 1),
+            tex(format::mtl::R32_UINT, 128, 128, 1 | 2 | 16),
+        ]
+    });
+    let buf = m.new_buffer(65536).expect("buffer");
+    const ROUNDS: usize = 48;
+    let (mut abandoned, mut through, mut last) = (0usize, 0usize, 0u64);
+    let mut slowest = Duration::ZERO;
+    for round in 0..ROUNDS {
+        let mut s = Stream::default();
+        s.clear_uav(0, buf.handle, 0, 16 | (2 << 32), 0, [round as u32, 0, 0, 0]);
+        if let Some([color, depth, motion, dst]) = &mfx {
+            let flags = (0x01u64 | 0x08 | 0x20) | (u64::from(round == 0) << 16);
+            s.temporal_upscale(
+                color.handle,
+                depth.handle,
+                motion.handle,
+                0,
+                0,
+                dst.handle,
+                [64, 64],
+                [128, 128],
+                [64, 64],
+                [0.0, 0.0],
+                [1.0, 1.0],
+                1.0,
+                0.0,
+                [0.1, 1000.0, 60.0, 1.0 / 30.0],
+                flags,
+            );
+            s.clear_uav(0, buf.handle, 0, 16 | (2 << 32), 0, [round as u32, 1, 0, 0]);
+        }
+        // Alternating queues with async compute; MetalFX on the direct one only.
+        let flags = if split { 0 } else { (round & 1) as u64 };
+        let Ok(serial) = m.submit_opts(&mut s, flags) else {
+            abandoned += 1;
+            continue;
+        };
+        through += 1;
+        let started = Instant::now();
+        let done = m.wait(serial, Duration::from_secs(5));
+        assert!(
+            done >= serial,
+            "round {round}: wait for {serial} returned {done} after {:?} ({abandoned} abandoned before)",
+            started.elapsed()
+        );
+        while completed() < serial {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "round {round}: COMPLETED stuck at {} below {serial}",
+                completed()
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        slowest = slowest.max(started.elapsed());
+        last = serial;
+    }
+    // Drain what an abandoned submission committed before releasing it.
+    let tail = loop {
+        let mut s = Stream::default();
+        s.clear_uav(0, buf.handle, 0, 16 | (2 << 32), 0, [0, 2, 0, 0]);
+        if let Ok(serial) = m.submit(&mut s) {
+            break serial;
+        }
+    };
+    assert!(m.wait(tail, Duration::from_secs(5)) >= tail, "final wait timed out");
+    println!(
+        "abandoned_submissions_do_not_hold_back_later_ones: {abandoned} abandoned, {through} went through, \
+         slowest wait+completion {slowest:?}, last serial {last}, COMPLETED {}; hook {hook}; MACBOX_METAL_ASYNC_COMPUTE={}; MACBOX_METAL4_CMD={}",
+        completed(),
+        std::env::var("MACBOX_METAL_ASYNC_COMPUTE").unwrap_or_default(),
+        std::env::var("MACBOX_METAL4_CMD").unwrap_or_default()
+    );
+    assert!(abandoned > 0, "the hook abandoned no submission");
+    assert!(through > 0, "no submission went through");
+    assert!(slowest < Duration::from_secs(1), "slowest wait+completion {slowest:?}");
+    m.release(buf.handle);
+    for t in mfx.into_iter().flatten() {
+        m.release(t.handle);
+    }
+}
