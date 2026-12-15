@@ -125,6 +125,11 @@ static _Atomic u64 last_compute_serial;
 static u64 last_upload_serial;
 static os_unfair_lock done_lock = OS_UNFAIR_LOCK_INIT;
 static u64 done_contiguous;
+// `wait_serial` callers sleeping until the completion handlers reach their
+// serial; `mark_serial_done` wakes them while any waits.
+static pthread_mutex_t done_wait_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t done_wait_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic u64 done_waiters;
 // Start with a 1024-bit window; grow it if queues finish farther out of order.
 static u64 done_bits_inline[16];
 static u64 *done_bits = done_bits_inline;
@@ -902,6 +907,11 @@ static void mark_serial_done(u64 serial)
 publish_done:;
     u64 cur = done_contiguous;
     os_unfair_lock_unlock(&done_lock);
+    if (atomic_load(&done_waiters) > 0) {
+        pthread_mutex_lock(&done_wait_lock);
+        pthread_cond_broadcast(&done_wait_cv);
+        pthread_mutex_unlock(&done_wait_lock);
+    }
     if (!completion_word) return;
     u64 seen = atomic_load(completion_word);
     while (seen < cur && !atomic_compare_exchange_weak(completion_word, &seen, cur)) {}

@@ -3909,9 +3909,33 @@ static NTSTATUS submit(void *p)
 // 8: waits until the GPU has finished serial `serial` or `timeout_ms` passed;
 // `done` is the last serial finished.
 struct wait_args { u64 serial, timeout_ms, done; };
+// Waits until the completion handlers have finished every serial up to
+// `want` (`mark_serial_done`), `gpu_dead()` or `deadline_ns` (`now_ns`); the
+// contiguous serial they reached. Each sleep asks for at most 2 ms, so a
+// wake-up that crosses the waiter's check costs about one such slice (the
+// timeout requested, not a scheduling guarantee).
+static u64 wait_done_contiguous(u64 want, u64 deadline_ns)
+{
+    u64 cur = completed_serial();
+    if (cur >= want) return cur;
+    atomic_fetch_add(&done_waiters, 1);
+    pthread_mutex_lock(&done_wait_lock);
+    while ((cur = completed_serial()) < want && !gpu_dead()) {
+        u64 now = now_ns();
+        if (now >= deadline_ns) break;
+        u64 slice = deadline_ns - now < 2000000 ? deadline_ns - now : 2000000;
+        struct timespec rel = { 0, (long)slice };
+        pthread_cond_timedwait_relative_np(&done_wait_cv, &done_wait_lock, &rel);
+    }
+    pthread_mutex_unlock(&done_wait_lock);
+    atomic_fetch_sub(&done_waiters, 1);
+    return cur;
+}
+
 static NTSTATUS wait_serial(void *p)
 {
     struct wait_args *a = p;
+    u64 wait_from_ns = now_ns();
     @autoreleasepool {
         if (gpu_dead()) {
             mark_serial_done(a->serial);
@@ -3929,11 +3953,14 @@ static NTSTATUS wait_serial(void *p)
         if (compute_event && c_target > 0) {
             [compute_event waitUntilSignaledValue:c_target timeoutMS:a->timeout_ms];
         }
-        os_unfair_lock_lock(&done_lock);
-        u64 cur = done_contiguous;
-        os_unfair_lock_unlock(&done_lock);
-        u64 ev_val = event.signaledValue;
-        a->done = (compute_at_wait > 0) ? cur : (cur > ev_val ? cur : ev_val);
+        // An event moves when the GPU reaches the end of a command buffer;
+        // Metal completes the command buffer a little later and until then
+        // still needs what it names (command buffers are unretained). Callers
+        // release a submission's resources once this returns, so wait for the
+        // completion handlers too, within the same timeout.
+        u64 want = d_target > c_target ? d_target : c_target;
+        u64 budget_ns = a->timeout_ms > UINT64_MAX / 4000000 ? UINT64_MAX / 4 : a->timeout_ms * 1000000;
+        a->done = wait_done_contiguous(want, wait_from_ns + budget_ns);
     }
     return 0;
 }
