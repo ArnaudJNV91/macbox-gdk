@@ -82,6 +82,17 @@ static int fg_ui_env_int(const char *name, int def, int lo, int hi)
     return (end && end != e && x >= lo && x <= hi) ? (int)x : def;
 }
 
+// Strict mask mode cannot interpolate a final color with the UI baked in.
+// Check both presentation paths. Calibration still needs matching frame pairs
+// in the seed path, even when the title has not given us a pre-UI copy.
+static int fg_ui_can_interpolate(int mode, int kind)
+{
+    if (mode != 0 || kind != 0) return 1;
+    static int strict = -1;
+    if (strict < 0) strict = fg_ui_env_int("MACBOX_FG_AUTO_UI_STRICT", 0, 0, 1);
+    return !strict;
+}
+
 // Mask dilation in 4x4 blocks (`MACBOX_FG_AUTO_UI_DILATE`, pixels).
 static int fg_ui_radius(void)
 {
