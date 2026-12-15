@@ -6,6 +6,7 @@
 use super::halves_local_tests::{PROLOGUE, S_ENDPGM, V16_IS_32_TIMES_V0, native, sop1, store};
 use super::lower::uav_order::{Order, analyze};
 use super::lower::{self, Mac};
+use crate::native::{NativeProgram, UsedResource};
 use crate::structure::Set;
 use crate::{gfx10, io, ir, resource, structure};
 
@@ -47,12 +48,14 @@ fn program(body: &[u32]) -> Vec<u32> {
 /// instruction names at its barriers and unordered sites (`end` for a
 /// block's end).
 fn order(body: &[u32]) -> Option<(Order, Vec<String>, Vec<String>)> {
-    let words = program(body);
-    let native = native(&words, 64, 0);
+    native_order(&native(&program(body), 64, 0))
+}
+
+fn native_order(native: &NativeProgram) -> Option<(Order, Vec<String>, Vec<String>)> {
     let p = ir::build(&native.code, true, native.vgprs).unwrap();
     let st = structure::structure(&p).unwrap();
     let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
-    let o = analyze(&p, &st, &native, &res, &Set::default())?;
+    let o = analyze(&p, &st, native, &res, &Set::default())?;
     let name = |&(b, i): &(usize, usize)| match p.blocks[b].insts.get(i) {
         Some(inst) => inst.name().to_string(),
         None => "end".to_string(),
@@ -134,6 +137,49 @@ fn a_load_in_divergent_code_gets_a_barrier_before_the_branch() {
     let body = cat(&[&store(0, 0), &[THREAD_0, SAVEEXEC, execz(3)], &load(4, 4), &[S_WAITCNT_VM, RESTORE]]);
     let (_, at, un) = order(&body).unwrap();
     assert_eq!(at, ["end"]);
+    assert!(un.is_empty());
+}
+
+/// The two loads in the divergent block contribute to one reach mask.
+/// Resource 63 is the first wildcard. OR-ing it with a known resource
+/// must not hide a possible alias with the store before the branch.
+#[test]
+fn a_wildcard_among_divergent_loads_still_orders_the_store() {
+    // The prologue's UAV is resource 2 at dword 16. Add one every four dwords.
+    let dword = |index: u32| 16 + (index - 2) * 4;
+    let check = |last: u32| {
+        let byte_offset = dword(last) * 4;
+        let words = program(&cat(&[
+            &[
+                0xF408_0B02,
+                0xFA00_0050, // s_load_dwordx4 s[44:47], s[4:5], 0x50
+                0xF408_0C02,
+                0xFA00_0000 | byte_offset, // s_load_dwordx4 s[48:51], s[4:5], byte offset
+                0xBF8C_C07F,               // s_waitcnt lgkmcnt(0)
+            ],
+            &store(0, 0),
+            &[THREAD_0, SAVEEXEC, execz(5)],
+            &[0xE030_1000, 0x800B_0410], // buffer_load_dword v4, v16, s[44:47], 0 offen
+            &[0xE030_1000, 0x800C_0510], // buffer_load_dword v5, v16, s[48:51], 0 offen
+            &[S_WAITCNT_VM, RESTORE],
+        ]));
+        let mut n = native(&words, 64, 0);
+        let uav = n.used[2];
+        for index in 3..=last {
+            n.used.push(UsedResource {
+                table_offset_dwords: dword(index),
+                lower_bound: index - 2,
+                ..uav
+            });
+        }
+        native_order(&n)
+    };
+    assert!(
+        check(62).is_none(),
+        "resources 3 and 62 are disjoint from 2"
+    );
+    let (_, at, un) = check(63).expect("resource 63 may alias the store");
+    assert_eq!(at, ["end"], "expected a barrier before the divergent loads");
     assert!(un.is_empty());
 }
 
