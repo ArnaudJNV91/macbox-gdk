@@ -842,7 +842,7 @@ impl MetalPhysicalHeap {
         let m = crate::metal::metal()?;
         let buf = m.new_buffer_on_demand(len, lazy)?;
         if lazy {
-            crate::metal::memory::register_lazy_phys_handle(buf.handle);
+            crate::metal::memory::register_lazy_phys_handle(buf.handle, buf.gpu, len as u64);
         }
         Some(Self {
             handle: buf.handle,
