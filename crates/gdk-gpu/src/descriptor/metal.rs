@@ -1792,20 +1792,10 @@ impl MetalHeap {
             unsafe { strides.at.cast::<u32>().add(idx_u).write(stride_val) };
         }
         if missed_va != 0 {
-            let heap_addr = self as *const MetalHeap as usize;
-            let page = missed_va >> 16;
-            let retry_now = {
-                note_missed_slot(page, heap_addr, index);
+            self.store_waiting_key(index, key, WaitsOn::Page(missed_va), || {
                 crate::metal::memory::wrap_epoch() != epoch_before
                     && crate::metal::memory::translate(missed_va, 1).is_some()
-            };
-            if retry_now {
-                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
-                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
-                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
-            } else {
-                self.keys[idx_u].store(key, Ordering::Release);
-            }
+            });
         } else {
             self.keys[idx_u].store(key, Ordering::Release);
         }
@@ -2059,34 +2049,16 @@ impl MetalHeap {
             unsafe { strides.at.cast::<u32>().add(idx_u).write(stride_val) };
         }
         if meta.missed_va != 0 {
-            let heap_addr = self as *const MetalHeap as usize;
-            let page = meta.missed_va >> 16;
-            let retry_now = {
-                note_missed_slot(page, heap_addr, index);
+            self.store_waiting_key(index, if has_view { key } else { 0 }, WaitsOn::Page(meta.missed_va), || {
                 crate::metal::memory::wrap_epoch() != epoch_before
                     && crate::metal::memory::translate(meta.missed_va, 1).is_some()
-            };
-            if retry_now {
-                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
-                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
-                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
-            } else {
-                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
-            }
+            });
         } else if meta.lazy_target_mem != 0 {
-            let heap_addr = self as *const MetalHeap as usize;
-            let retry_now = {
-                note_lazy_target_slot(meta.lazy_target_mem, heap_addr, index);
+            let mem = meta.lazy_target_mem;
+            self.store_waiting_key(index, if has_view { key } else { 0 }, WaitsOn::Target(mem), || {
                 crate::metal::texture::target_made_epoch() != target_epoch_before
-                    && crate::metal::texture::has_target_at(meta.lazy_target_mem)
-            };
-            if retry_now {
-                self.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
-                self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
-                self.forgotten_epoch.store(u64::MAX, Ordering::Release);
-            } else {
-                self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
-            }
+                    && crate::metal::texture::has_target_at(mem)
+            });
         } else {
             self.keys[idx_u].store(if has_view { key } else { 0 }, Ordering::Release);
         }
@@ -2096,6 +2068,32 @@ impl MetalHeap {
             old_depth,
         ));
         (drop_item, wrap_noted, cached)
+    }
+
+    /// Stores the key of slot `index`, whose entry stands in for what `on`
+    /// names until that arrives, and has the slot wait for it. `arrived`
+    /// says it came while the entry was being made.
+    ///
+    /// The key goes in before the slot is on the wait list: the waker marks
+    /// it without the slot's stripe lock, and a key stored after that would
+    /// undo the mark and keep the stand-in under a key that looks up to date.
+    fn store_waiting_key(&self, index: u32, key: u64, on: WaitsOn, arrived: impl FnOnce() -> bool) {
+        let heap = self as *const MetalHeap as usize;
+        self.keys[index as usize].store(key, Ordering::Release);
+        match on {
+            WaitsOn::Page(va) => note_missed_slot(va >> 16, heap, index),
+            WaitsOn::Target(mem) => note_lazy_target_slot(mem, heap, index),
+        }
+        let retry_now = arrived();
+        #[cfg(test)]
+        if let Some(f) = WAITING_PAUSE.take() {
+            f();
+        }
+        if retry_now {
+            self.keys[index as usize].store(FORGOTTEN_KEY, Ordering::Release);
+            self.forgotten.lock().unwrap_or_else(|e| e.into_inner()).push(index);
+            self.forgotten_epoch.store(u64::MAX, Ordering::Release);
+        }
     }
 
     /// Writes slot `index`'s entry, or has the GPU write it after what was
@@ -2810,6 +2808,21 @@ fn forget_missed_heap(heap: usize) {
     if removed > 0 {
         MISSED_WAITS_COUNT.fetch_sub(removed, Ordering::Release);
     }
+}
+
+/// What a slot holding a stand-in waits for.
+enum WaitsOn {
+    /// A wrap holding this address.
+    Page(u64),
+    /// A render, depth or unordered-access target at this title memory.
+    Target(usize),
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once by this thread's next [`MetalHeap::store_waiting_key`], after
+    /// its look at what arrived.
+    static WAITING_PAUSE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }
 
 /// Descriptor slots holding a read-only SRV of a render/depth/UAV target that
@@ -5780,6 +5793,34 @@ mod tests {
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
 
+    /// A target made while a slot viewing it is being written, with the slot
+    /// on the wait list: the next sync gives the slot its texture.
+    #[test]
+    fn a_target_made_while_its_view_is_written_wakes_the_slot() {
+        const RGBA8_UNORM: u32 = 28;
+        const RENDER_TARGET: u32 = 1;
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED a_target_made_while_its_view_is_written_wakes_the_slot: no Metal bridge");
+            return;
+        };
+        let res = crate::resource::test_texture_flags(64, 64, RGBA8_UNORM, 0, RENDER_TARGET) as usize;
+        let view = View::Shader(res, Some([RGBA8_UNORM, 4, 0x1688, 0, 0, u32::MAX, 0, 0, 0, 0]));
+        let mut record = [0u32; 4];
+        let handle = record.as_mut_ptr() as u64;
+        super::super::record(handle, view);
+        assert!(crate::metal::texture::existing(res as This).is_none(), "no target yet");
+        WAITING_PAUSE.set(Some(Box::new(move || {
+            // The other thread must not need a lock the writer holds.
+            let made = std::thread::spawn(move || crate::metal::texture::texture(res as This).is_some());
+            assert!(made.join().expect("the target's thread"), "the target is made");
+        })));
+        h.mirror(0, handle);
+        let t = crate::metal::texture::existing(res as This).expect("made during the write");
+        assert_eq!(h.slot_tex_root[0].load(Ordering::Relaxed), 0, "the stand-in is written");
+        h.sync_forgotten(handle, 16);
+        assert_eq!(h.slot_tex_root[0].load(Ordering::Relaxed), t.handle, "the slot views the target");
+    }
+
     /// A slot made from a wrap, cleared, asked about (`has_live_uses`, as
     /// the statistics line and the span eviction pass do while no slot names
     /// the wrap) and made again from the same wrap in the same chunk is
@@ -5992,6 +6033,44 @@ mod tests {
         assert!(h.forgotten.lock().unwrap_or_else(|e| e.into_inner()).contains(&5));
         crate::metal::memory::unwrap(at as usize + (1 << 16), 0);
         crate::metal::memory::unwrap(at as usize, 0);
+        // SAFETY: ours, no longer used.
+        unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// A page that arrives while a view cut short of it is being written: the
+    /// slot is made again, and waits for the page still missing after that.
+    #[test]
+    fn a_page_that_arrives_while_its_view_is_written_wakes_the_slot() {
+        const PAGE: usize = 1 << 16;
+        let Some(h) = MetalHeap::new(false, 8) else {
+            println!("SKIPPED a_page_that_arrives_while_its_view_is_written_wakes_the_slot: no Metal bridge");
+            return;
+        };
+        // SAFETY: a fresh allocation of ours.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        crate::metal::memory::wrap(at, PAGE);
+        let mut stripe = HashMap::default();
+        let mut last_chunk_wrap = (0u32, 0u64);
+        let mut write = || {
+            let epoch = crate::metal::memory::wrap_epoch();
+            let _ = h.write_inline_buffer_in_stripe(
+                &mut stripe, 5, 41, at as u64, 3 << 16, false, 0, false, [0; 4], 0, epoch, &mut last_chunk_wrap, None,
+            );
+        };
+        WAITING_PAUSE.set(Some(Box::new(move || {
+            let arrive = move || crate::metal::memory::wrap(at + PAGE, PAGE);
+            std::thread::spawn(arrive).join().expect("the wrapping thread");
+        })));
+        write();
+        assert_eq!(h.keys[5].load(Ordering::Acquire), FORGOTTEN_KEY, "the wake is kept");
+        write();
+        assert_eq!(h.keys[5].load(Ordering::Acquire), 41, "made again, waiting for the third page");
+        crate::metal::memory::wrap(at + 2 * PAGE, PAGE);
+        assert_eq!(h.keys[5].load(Ordering::Acquire), FORGOTTEN_KEY, "woken by it too");
+        drop(h);
+        for i in (0..3).rev() {
+            crate::metal::memory::unwrap(at + i * PAGE, 0);
+        }
         // SAFETY: ours, no longer used.
         unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
     }
