@@ -674,6 +674,9 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
 
         u64 dbg_step = 0, dbg_at = 0, dbg_kind = 0, dbg_len = 0;
         int sub_cb_committed = 0;
+        // What this submission took and nothing signals yet
+        // (`abandon_submission`).
+        u64 open_serial = 0, open_qseq = 0;
         id<MTL4ComputeCommandEncoder> ce4 = nil;
         id<MTL4RenderCommandEncoder> r4 = nil;
         id<MTL4CommandAllocator> alloc4 = nil;
@@ -3479,6 +3482,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         }
 
         u64 serial = ++last_serial;
+        open_serial = serial;
         if (scr_slot >= 0) scr4_serial[qid][scr_slot] = serial;
         if (tlab_slot >= 0) tlab4_serial[qid][tlab_slot] = serial;
         if (rect_slot >= 0) rect4_serial[qid][rect_slot] = serial;
@@ -3535,6 +3539,7 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         id<MTLSharedEvent> sig_ev = use_compute ? compute_event : event;
         id<MTLSharedEvent> ord_ev = use_compute ? compute_order_event : queue_order_event;
         u64 qseq = ord_ev ? (use_compute ? ++compute_order_seq : ++queue_order_seq) : 0;
+        open_qseq = qseq;
         id<MTLResidencySet> ovf_final = detile_overflow;
         double committed = CACurrentMediaTime();
         last_commit_at = committed;
@@ -3576,6 +3581,11 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         mtl4_nonrender_pending[qid] = nonrender_pending;
 
         [q4 commit:&cb4 count:1 options:opts4];
+        // Committed: its feedback handler marks the serial, and the order value
+        // stays its own even if a signal below raises. A signal that went
+        // through may already carry it, so it is never handed back.
+        open_serial = 0;
+        open_qseq = 0;
         [q4 signalEvent:sig_ev value:serial];
         if (qseq > 0) {
             if (!use_compute && queue_order_fast) [q4 signalEvent:queue_order_fast value:qseq];
@@ -3604,6 +3614,18 @@ static NTSTATUS submit_mtl4(struct submit_args *a)
         a->serial = serial;
         a->ok = 1;
         } @catch (NSException *ex) {
+            // First: nothing below may leave the serial or the order value
+            // pending.
+            if (open_serial || open_qseq) {
+                // A part committed earlier may still use this submission's
+                // detile slots, and nothing tracks when Metal completes it:
+                // retire them for good rather than reuse them on this serial.
+                if (open_serial && sub_cb_committed) {
+                    for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = UINT64_MAX;
+                    for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = UINT64_MAX;
+                }
+                abandon_submission(open_serial, use_compute ? &compute_order_seq : &queue_order_seq, open_qseq);
+            }
             if (detile_overflow_requested) [detile_overflow endResidency];
             fprintf(stderr, "macbox_metal: Metal 4 submit NSException step=%llu word=%llu/%llu kind=%llu len=%llu name=%s reason=%s\n",
                     dbg_step, dbg_at, a->words, dbg_kind, dbg_len,

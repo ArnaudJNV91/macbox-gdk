@@ -116,6 +116,10 @@ static NTSTATUS submit(void *p)
         int detile_jobs_used_n = 0;
         u64 detile_done_serial = 0;
         int detile_done_loaded = 0;
+        // What this submission took, until its command buffer is committed
+        // (`abandon_submission`).
+        u64 open_serial = 0, open_qseq = 0;
+        id<MTLCommandBuffer> open_cb = nil;
 #define DBG_MARK(st, pos, knd, ln) do { \
             dbg_step = (st); dbg_at = (pos); dbg_kind = (knd); dbg_len = (ln); \
             a->bad = (pos); \
@@ -3643,6 +3647,8 @@ static NTSTATUS submit(void *p)
             }
         }
         u64 serial = ++last_serial;
+        open_serial = serial;
+        open_cb = commands;
         if (scratch_slot >= 0) scratch_serial[scratch_slot] = serial;
         if (tlab_slot >= 0) tlab_serial[tlab_slot] = serial;
         if (rect_slot >= 0) rect_ring_serial[rect_slot] = serial;
@@ -3680,6 +3686,7 @@ static NTSTATUS submit(void *p)
             [commands encodeSignalEvent:event value:serial];
         }
         u64 qseq = (!use_compute && queue_order_event) ? ++queue_order_seq : 0;
+        open_qseq = qseq;
         if (qseq > 0) order_signal(commands, qseq);
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, depth-sync, and transient view objects alive until the GPU finishes.
@@ -3817,6 +3824,9 @@ static NTSTATUS submit(void *p)
         DBG_MARK(9, at, 0, 0);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
         [commands commit];
+        open_serial = 0;
+        open_qseq = 0;
+        open_cb = nil;
         sub_cb_committed = 1;
         detile_overflow = nil;
         detile_overflow_requested = 0;
@@ -3842,6 +3852,19 @@ static NTSTATUS submit(void *p)
         a->serial = serial;
         a->ok = 1;
         } @catch (NSException *ex) {
+            // First: nothing below may leave the serial or the order value
+            // pending. A command buffer that `commit` did commit before raising
+            // finishes them itself.
+            if ((open_serial || open_qseq) && !(open_cb && open_cb.status >= MTLCommandBufferStatusCommitted)) {
+                // A part committed earlier may still use this submission's
+                // detile slots, and nothing tracks when Metal completes it:
+                // retire them for good rather than reuse them on this serial.
+                if (open_serial && sub_cb_committed) {
+                    for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = UINT64_MAX;
+                    for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = UINT64_MAX;
+                }
+                abandon_submission(open_serial, &queue_order_seq, open_qseq);
+            }
             if (detile_overflow_requested) [detile_overflow endResidency];
             NSArray<NSString *> *syms = ex.callStackSymbols;
             fprintf(stderr, "macbox_metal: submit NSException async=%d step=%llu word=%llu/%llu kind=%llu len=%llu name=%s reason=%s\n",

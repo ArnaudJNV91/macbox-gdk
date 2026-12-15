@@ -916,6 +916,25 @@ static u64 completed_serial(void)
     return done;
 }
 
+// A submission took `serial`, and `qseq` from `*order_seq` (0: none), then
+// raised before its command buffer was committed. Called first in its @catch,
+// under `submit_lock`. Nothing will signal either value:
+// - `qseq` is handed back, or the next command buffer ordered on that counter
+//   would wait for it forever. Every reader of the counters holds `submit_lock`.
+// - `serial` is marked done, so `done_contiguous` can pass it once every
+//   earlier serial is done. Its event is not signalled and it is not recorded as
+//   a wait target: earlier command buffers may still be running, and each
+//   queue's event already skips the serials of the other queue.
+// If part of the submission was already committed (a split before MetalFX or
+// frame generation), the caller first retires the detile slots it tagged with
+// `serial`: they are the only slots reused once `done_contiguous` passes a
+// serial (the scratch, TLAB, rect and depth rings follow the queue's event).
+static void abandon_submission(u64 serial, u64 *order_seq, u64 qseq)
+{
+    if (qseq && order_seq && *order_seq == qseq) *order_seq = qseq - 1;
+    if (serial) mark_serial_done(serial);
+}
+
 // Opt-in GPU stream profiler (`MACBOX_METAL_STATS=1`: counts/frame;
 // `MACBOX_METAL_STATS=2`: counts/frame + Apple Silicon hardware GPU pass timestamps).
 static _Atomic int metal_stats = -1;
