@@ -5774,7 +5774,22 @@ kernel void main_cs(device uint *out [[buffer(0)]], uint tid [[thread_position_i
 #[test]
 fn idle_detile_scratch_is_released_on_the_next_upload() {
     use gdk_formats::texture::{Desc, Dimension, Layout, Swizzle};
-    let Some(m) = bridge("idle_detile_scratch_is_released_on_the_next_upload") else { return };
+    const NAME: &str = "idle_detile_scratch_is_released_on_the_next_upload";
+    const CHILD: &str = "MACBOX_TEST_IDLE_DETILE_CHILD";
+    // The device counter includes every test's resources. Start with an empty
+    // ring so older slots cannot satisfy the drop or displace our large upload.
+    if std::env::var_os(CHILD).is_none() {
+        let Some(_) = bridge(NAME) else { return };
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("metal::tests::{NAME}"), "--nocapture", "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && log.contains("1 passed") && !log.contains("SKIPPED"), "{log}");
+        return;
+    }
+    let m = bridge(NAME).expect("Metal bridge required");
     let upload = |side: u32| {
         let layout = Layout::new(&Desc {
             dimension: Dimension::Tex2d,
@@ -5824,9 +5839,8 @@ fn idle_detile_scratch_is_released_on_the_next_upload() {
     let small = upload(128);
     let large = upload(4096);
     run(&[&small.3, &large.3]);
-    m.release(large.2.handle);
-    m.release(large.1.handle);
-    drop(large.0);
+    // Keep both source and destination alive across both samples. A delayed
+    // release of either one could otherwise account for the entire drop.
     let before = m.current_allocated_bytes();
     std::thread::sleep(Duration::from_millis(2200));
     run(&[&small.3]);
@@ -5837,6 +5851,8 @@ fn idle_detile_scratch_is_released_on_the_next_upload() {
         before >> 20,
         after >> 20
     );
+    m.release(large.2.handle);
+    m.release(large.1.handle);
     m.release(small.2.handle);
     m.release(small.1.handle);
 }
