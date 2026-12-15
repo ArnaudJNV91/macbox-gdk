@@ -41,7 +41,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 plutil -insert MacBoxRoot -string "$ROOT" "$APP/Contents/Info.plist"
 
-SDK_VERSION=$(xcrun --show-sdk-version)
+SDK_VERSION=$(xcrun --sdk macosx --show-sdk-version)
 BUNDLE_EXE="$APP/Contents/MacOS/MacBoxLauncher"
 TMP_EXE="$BUNDLE_EXE.vtool"
 vtool -set-build-version macos 15.0 "$SDK_VERSION" -replace -output "$TMP_EXE" "$BUNDLE_EXE"
