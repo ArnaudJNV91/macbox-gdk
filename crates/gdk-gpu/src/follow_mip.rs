@@ -1,3 +1,5 @@
+// Ported from Stefan2142/macbox-gdk-neonframes (MACBOX_TEX_FOLLOW_MIN 0dc8a78, MACBOX_TEX_SKIP_UNNAMED 8736e65).
+
 //! `MACBOX_TEX_FOLLOW_MIN=1` (default off). With it, the upload pass and the
 //! write watch of an eligible title-memory texture follow the `MostDetailedMip`
 //! of the title's views of it instead of the lowest one ever seen
