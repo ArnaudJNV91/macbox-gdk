@@ -1154,14 +1154,121 @@ fn coalesce_wait(front: Option<&SubmitJob>, serials: (u64, u64), sync: bool, rem
     }
 }
 
+static SUBMIT_STAGE: AtomicUsize = AtomicUsize::new(0);
+static PAY_STAGE: AtomicUsize = AtomicUsize::new(0);
+
+fn observer_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+#[derive(Default)]
+struct StallWindow {
+    ticks: u32,
+}
+
+impl StallWindow {
+    fn sample(&mut self, frame: u64, changed: bool) -> (bool, bool) {
+        if changed {
+            let resumed = frame >= 300 && self.ticks >= 4;
+            self.ticks = 0;
+            return (false, resumed);
+        }
+        self.ticks = self.ticks.saturating_add(1);
+        (frame >= 300 && matches!(self.ticks, 4 | 8 | 12), false)
+    }
+}
+
+fn try_observe<T, R>(mutex: &Mutex<T>, inspect: impl FnOnce(&T) -> R) -> Option<R> {
+    mutex.try_lock().ok().map(|value| inspect(&value))
+}
+
+// The observer does not wait for queue locks or issue GPU work. Its
+// independent measurements are approximate; None means unavailable.
+fn observe_queues() {
+    let mut frame = crate::frame::current();
+    let mut window = StallWindow::default();
+    loop {
+        std::thread::sleep(Duration::from_secs(1));
+        let now = crate::frame::current();
+        let (snapshot, resumed) = window.sample(frame, now != frame);
+        if resumed {
+            eprintln!("macbox queue observer frame advanced previous={frame} current={now}");
+        }
+        frame = now;
+        if !snapshot {
+            continue;
+        }
+        let queued = try_observe(&SUBMIT, VecDeque::len);
+        let pending = try_observe(&PENDING_PRESENTS, |n| *n);
+        let owed = try_observe(&COMPLETION, |c| (c.owed.len(), c.last, c.paying));
+        let state_busy = try_observe(&STATE, |_| ()).is_none();
+        let uploads_busy = try_observe(&UPLOAD_LOCK, |_| ()).is_none();
+        let submit = ["idle", "batch", "uploads", "signal", "present", "sync"][SUBMIT_STAGE.load(Ordering::Relaxed)];
+        let completion = ["idle", "gpu_wait", "retire", "pump"][PAY_STAGE.load(Ordering::Relaxed)];
+        eprintln!(
+            "macbox queue observer frame unchanged frame={frame} ticks={} submit={submit} completion={completion} jobs={queued:?} presents={pending:?} owed={owed:?} state_busy={state_busy} upload_busy={uploads_busy} holding={} enqueued={} committed={} finished={} paid={} pending_cpu={}",
+            window.ticks, HOLDING.load(Ordering::Relaxed), ENQUEUED_SEQ.load(Ordering::Relaxed),
+            COMMITTED_SEQ.load(Ordering::Relaxed), FINISHED_SEQ.load(Ordering::Relaxed),
+            PAID_SEQ.load(Ordering::Relaxed), PENDING_CPU_WRITE_ENTRIES.load(Ordering::Relaxed),
+        );
+    }
+}
+
+#[test]
+fn observer_is_opt_in() {
+    for value in [None, Some("0"), Some("true"), Some(""), Some("01")] {
+        assert!(!observer_enabled(value));
+    }
+    assert!(observer_enabled(Some("1")));
+}
+
+#[test]
+fn observer_snapshots_are_bounded_and_reset_on_progress() {
+    let mut window = StallWindow::default();
+    for _ in 0..20 {
+        assert_eq!(window.sample(299, false), (false, false));
+    }
+    assert_eq!(window.sample(299, true), (false, false));
+    assert_eq!((1..=100).filter(|_| window.sample(300, false).0).collect::<Vec<_>>(), [4, 8, 12]);
+    assert_eq!(window.sample(300, true), (false, true));
+    for _ in 0..3 {
+        assert_eq!(window.sample(301, false), (false, false));
+    }
+    assert_eq!(window.sample(301, true), (false, false));
+    for _ in 0..3 {
+        assert_eq!(window.sample(302, false), (false, false));
+    }
+    assert_eq!(window.sample(302, false), (true, false));
+}
+
+#[test]
+fn observer_does_not_wait_for_a_locked_snapshot() {
+    let mutex = Mutex::new(7);
+    let held = mutex.lock().unwrap();
+    assert_eq!(try_observe(&mutex, |n| *n), None);
+    drop(held);
+    assert_eq!(try_observe(&mutex, |n| *n), Some(7));
+}
+
 /// Starts, once, the dedicated Metal submit worker and completion worker.
 fn workers() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("macbox metal submit".into()).spawn(|| {
+        let observe = observer_enabled(std::env::var("MACBOX_QUEUE_OBSERVER").ok().as_deref());
+        let observe = observe && match std::thread::Builder::new().name("macbox queue observer".into()).spawn(observe_queues) {
+            Ok(_) => true,
+            Err(err) => {
+                eprintln!("macbox queue observer unavailable: {err}");
+                false
+            }
+        };
+        let _ = std::thread::Builder::new().name("macbox metal submit".into()).spawn(move || {
             let Some(m) = super::metal() else { return };
             let mut last_submitted = 0;
             loop {
+                if observe {
+                    SUBMIT_STAGE.store(0, Ordering::Relaxed);
+                }
                 let job = {
                     let mut q = SUBMIT.lock().unwrap_or_else(|e| e.into_inner());
                     if q.is_empty() {
@@ -1247,6 +1354,15 @@ fn workers() {
                     }
                     job
                 };
+                if observe {
+                    SUBMIT_STAGE.store(match &job {
+                        SubmitJob::Batch { .. } => 1,
+                        SubmitJob::Uploads { .. } => 2,
+                        SubmitJob::Signal { .. } => 3,
+                        SubmitJob::Present { .. } => 4,
+                        SubmitJob::Sync(_) => 5,
+                    }, Ordering::Relaxed);
+                }
                 match job {
                     SubmitJob::Batch { seq, words, keep_bytes, mut owed, is_compute } => {
                         owed.max_seq = owed.max_seq.max(seq);
@@ -1380,9 +1496,12 @@ fn workers() {
                 }
             }
         });
-        let _ = std::thread::Builder::new().name("macbox metal completion".into()).spawn(|| {
+        let _ = std::thread::Builder::new().name("macbox metal completion".into()).spawn(move || {
             let Some(m) = super::metal() else { return };
             loop {
+                if observe {
+                    PAY_STAGE.store(0, Ordering::Relaxed);
+                }
                 let next = {
                     let mut c = COMPLETION.lock().unwrap_or_else(|e| e.into_inner());
                     while c.owed.is_empty() {
@@ -1399,8 +1518,17 @@ fn workers() {
                     }
                     c.owed.front().map_or(0, |(serial, _)| *serial)
                 };
+                if observe {
+                    PAY_STAGE.store(1, Ordering::Relaxed);
+                }
                 m.wait(next, Duration::from_millis(100));
+                if observe {
+                    PAY_STAGE.store(2, Ordering::Relaxed);
+                }
                 if complete() {
+                    if observe {
+                        PAY_STAGE.store(3, Ordering::Relaxed);
+                    }
                     let mut s = state();
                     pump(&mut s);
                 }
