@@ -340,6 +340,7 @@ dependencies = [
  "gdk-shader",
  "memchr",
  "mimalloc",
+ "same-file",
  "tracing",
  "walkdir",
 ]
