@@ -2691,13 +2691,43 @@ static uint8_t hud_char_code(char ch)
     }
 }
 
-// Sample host CPU %, process RAM MiB, system memory used % (of wire_limit),
+// Sample host CPU %, process RAM MiB, system memory used % (of hw.memsize),
 // and Apple Silicon GPU % off the present thread at a 500 ms cadence so
 // fill_fps_hud() only performs relaxed atomic loads and adds zero jitter.
 static _Atomic int hud_cpu_pct = -1;
 static _Atomic int hud_gpu_pct = -1;
 static _Atomic int hud_ram_mb = -1;
 static _Atomic int hud_sys_pct = -1;
+static _Atomic int hud_sys_level = 0;
+
+static u64 hud_clamp_u64(u64 v, u64 lo, u64 hi)
+{
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+
+static int hud_sys_severity(u64 sys_used, u64 total_ram, u64 wired_bytes, u64 wire_limit, int vm_pressure)
+{
+    int lvl = 0;
+    if (vm_pressure >= 4) lvl = 2;
+    else if (vm_pressure >= 2) lvl = 1;
+
+    const u64 gib = 1073741824ull;
+    if (total_ram > 0) {
+        u64 ram_free  = (total_ram > sys_used) ? (total_ram - sys_used) : 0;
+        u64 ram_amber = hud_clamp_u64((total_ram * 15ull) / 100ull, 3ull * gib, 8ull * gib);
+        u64 ram_red   = hud_clamp_u64((total_ram * 5ull)  / 100ull, (3ull * gib) / 2ull, (7ull * gib) / 2ull);
+        if (ram_free <= ram_red) lvl = 2;
+        else if (ram_free <= ram_amber && lvl < 1) lvl = 1;
+    }
+    if (wire_limit > 0 && (total_ram == 0 || wire_limit < total_ram)) {
+        u64 wire_free  = (wire_limit > wired_bytes) ? (wire_limit - wired_bytes) : 0;
+        u64 wire_amber = hud_clamp_u64((wire_limit * 12ull) / 100ull, 2ull * gib, 6ull * gib);
+        u64 wire_red   = hud_clamp_u64((wire_limit * 5ull)  / 100ull, 1ull * gib, (5ull * gib) / 2ull);
+        if (wire_free <= wire_red) lvl = 2;
+        else if (wire_free <= wire_amber && lvl < 1) lvl = 1;
+    }
+    return lvl;
+}
 // The system's thermal pressure level, as `powermetrics` shows it: 0 nominal,
 // 1 moderate, 2 heavy, 3 trapping, 4 sleeping. From heavy on macOS lowers the
 // GPU clock. NSProcessInfo.thermalState is coarser: it stays "fair" at heavy.
@@ -2768,10 +2798,7 @@ static void hud_maybe_refresh_sys_metrics(u64 now)
             lim_checked = 1;
             u64 lim_bytes = 0;
             size_t sz = sizeof(lim_bytes);
-            if (sysctlbyname("vm.global_user_wire_limit", &lim_bytes, &sz, NULL, 0) != 0 || lim_bytes == 0) {
-                sz = sizeof(lim_bytes);
-                if (sysctlbyname("hw.memsize", &lim_bytes, &sz, NULL, 0) != 0) lim_bytes = 0;
-            }
+            if (sysctlbyname("hw.memsize", &lim_bytes, &sz, NULL, 0) != 0) lim_bytes = 0;
             cached_lim_bytes = lim_bytes;
             vm_size_t hpg = 0;
             if (host_page_size(host_port, &hpg) == KERN_SUCCESS && hpg > 0) {
@@ -2788,12 +2815,21 @@ static void hud_maybe_refresh_sys_metrics(u64 now)
             if (host_statistics64(host_port, HOST_VM_INFO64, (host_info64_t)&vm64, &vm64_cnt) == KERN_SUCCESS) {
                 u64 app_pages = (vm64.internal_page_count > vm64.purgeable_count)
                     ? (u64)(vm64.internal_page_count - vm64.purgeable_count) : 0;
+                u64 wired_bytes = (u64)vm64.wire_count * cached_page_bytes;
                 u64 sys_used = (app_pages + (u64)vm64.wire_count + (u64)vm64.compressor_page_count)
                     * cached_page_bytes;
                 int pct = (int)(100.0 * (double)sys_used / (double)cached_lim_bytes + 0.5);
                 if (pct < 0) pct = 0;
-                if (pct > 999) pct = 999;
+                if (pct > 100) pct = 100;
+                u64 wire_limit = 0;
+                size_t wsz = sizeof(wire_limit);
+                if (sysctlbyname("vm.global_user_wire_limit", &wire_limit, &wsz, NULL, 0) != 0) wire_limit = 0;
+                int vm_pressure = 0;
+                size_t psz = sizeof(vm_pressure);
+                if (sysctlbyname("kern.memorystatus_vm_pressure_level", &vm_pressure, &psz, NULL, 0) != 0) vm_pressure = 0;
+                int lvl = hud_sys_severity(sys_used, cached_lim_bytes, wired_bytes, wire_limit, vm_pressure);
                 atomic_store_explicit(&hud_sys_pct, pct, memory_order_relaxed);
+                atomic_store_explicit(&hud_sys_level, lvl, memory_order_relaxed);
             }
         }
 
@@ -2911,6 +2947,7 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
     int gpu = atomic_load_explicit(&hud_gpu_pct, memory_order_relaxed);
     int ram_mb = atomic_load_explicit(&hud_ram_mb, memory_order_relaxed);
     int sys_pct = atomic_load_explicit(&hud_sys_pct, memory_order_relaxed);
+    int sys_level = atomic_load_explicit(&hud_sys_level, memory_order_relaxed);
     int thermal = atomic_load_explicit(&hud_thermal, memory_order_relaxed);
 
     char row0[52], row1[64];
@@ -2976,9 +3013,9 @@ static void fill_fps_hud(struct fps_hud_uniform *hud, float target_w, float targ
         size_t base_len = strlen(row1);
         sys_start = (uint32_t)(base_len + 3u);
         snprintf(row1 + base_len, sizeof(row1) - base_len, " | SYS %3d%%", sys_pct);
-        if (sys_pct >= 95) {
+        if (sys_level >= 2) {
             sys_r = 1.00f; sys_g = 0.38f; sys_b = 0.35f;
-        } else if (sys_pct >= 85) {
+        } else if (sys_level >= 1) {
             sys_r = 1.00f; sys_g = 0.82f; sys_b = 0.25f;
         }
     }
