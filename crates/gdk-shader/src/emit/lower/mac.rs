@@ -272,6 +272,8 @@ pub(crate) struct Mac {
     pub mesh_exact: bool,
     /// Apple Silicon AGX VALU lowering mode (`emit::Options::agx_fast_valu`).
     pub agx_fast_valu: u8,
+    /// Metal source beside the DXIL (`emit::Options::direct_msl`).
+    pub direct_msl: bool,
 }
 
 thread_local! {

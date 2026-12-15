@@ -701,21 +701,20 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
-    // Direct MSL emission depends on `MACBOX_METAL_FAST_IR` (nobounds) and `MACBOX_MSL_MAX_INSTS`.
-    let key = {
+    // And Metal source beside the DXIL (`crate::pipeline::metal::wants_msl`),
+    // with the switches it is made by; off, nothing.
+    let key = if options.direct_msl {
         let fast_ir = std::env::var("MACBOX_METAL_FAST_IR").unwrap_or_default();
         let max_insts = std::env::var("MACBOX_MSL_MAX_INSTS").unwrap_or_default();
-        if !fast_ir.is_empty() || !max_insts.is_empty() {
-            let mut h = blake3::Hasher::new();
-            h.update(&key);
-            h.update(b"msl_opts");
-            h.update(fast_ir.trim().as_bytes());
-            h.update(b"|");
-            h.update(max_insts.trim().as_bytes());
-            *h.finalize().as_bytes()
-        } else {
-            key
-        }
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"direct msl");
+        h.update(fast_ir.trim().as_bytes());
+        h.update(b"|");
+        h.update(max_insts.trim().as_bytes());
+        *h.finalize().as_bytes()
+    } else {
+        key
     };
     let key = if options.coalesce_read_misses {
         let mut h = blake3::Hasher::new();
@@ -864,6 +863,10 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         fast_fp: crate::mac_switches::fast_fp(),
         mesh_exact: crate::mac_switches::mesh_exact(),
         agx_fast_valu: crate::mac_switches::agx_fast_valu(),
+        #[cfg(windows)]
+        direct_msl: crate::pipeline::metal::wants_msl(),
+        #[cfg(not(windows))]
+        direct_msl: false,
     }
 }
 
@@ -1565,6 +1568,14 @@ mod tests {
         assert_ne!(translation_build(fp), translation_build(valu1));
         assert_ne!(translation_build(valu1), translation_build(valu2));
         assert_eq!(translation_build(off), translation_build(valu_without_fp));
+    }
+
+    /// Entries with Metal source and without are kept apart.
+    #[test]
+    fn the_cache_keys_on_direct_msl() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { direct_msl: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
     }
 
     #[test]

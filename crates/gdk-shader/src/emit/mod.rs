@@ -1170,6 +1170,10 @@ pub struct Options {
     /// finite/constant operands; `2` also lowers `legacy_mul` without zero
     /// guards outside non-finite producer cones). The shader cache keys on it.
     pub agx_fast_valu: u8,
+    /// Compute programs also come out as Metal source ([`HostShader::msl`]),
+    /// which takes time to make and is several times the size of the DXIL.
+    /// The DXIL is the same either way. The shader cache keys on it.
+    pub direct_msl: bool,
 }
 
 /// The clean-up passes [`Options::shader_clean`] can ask for, by bit (mac;
@@ -1755,6 +1759,7 @@ fn emit_form_with(
             fast_fp: options.fast_fp,
             mesh_exact: options.mesh_exact,
             agx_fast_valu: if options.fast_fp { options.agx_fast_valu } else { 0 },
+            direct_msl: options.direct_msl,
         },
     };
     let l = match lower::lower_with(&parts(st, res), keep, lockstep) {

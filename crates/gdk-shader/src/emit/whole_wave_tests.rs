@@ -642,6 +642,23 @@ fn slot_problems(got: &[u32]) -> Vec<String> {
     problems
 }
 
+/// Metal source is made only when asked for, and asking changes nothing else.
+#[test]
+fn metal_source_is_made_only_when_asked_for() {
+    for (what, words) in [("if", in_an_if()), ("loop", in_a_loop())] {
+        for threads in [64, 128] {
+            let off = emitted(&words, threads, run_sh()).expect("translates");
+            let asked = super::Options { direct_msl: true, ..run_sh() };
+            let mut on = emitted(&words, threads, asked).expect("translates");
+            assert!(off.msl.is_none(), "{what}, {threads} threads: made unasked");
+            let (source, group) = on.msl.take().expect("asked for");
+            assert!(source.contains("main_cs"), "{what}: {source}");
+            assert_eq!(group, [threads, 1, 1], "{what}");
+            assert_eq!(on, off, "{what}, {threads} threads: the rest differs");
+        }
+    }
+}
+
 /// The rule [`slot_problems`] checks, on slots the GPU cannot give.
 #[test]
 fn slot_problems_finds_overlaps_and_holes() {
