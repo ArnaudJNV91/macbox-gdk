@@ -906,15 +906,18 @@ static void mark_serial_done(u64 serial)
     }
 publish_done:;
     u64 cur = done_contiguous;
+    // Publish before unlocking: whoever then reads `done_contiguous` (a
+    // `wait_serial`) finds the completion word at least as far.
+    if (completion_word) {
+        u64 seen = atomic_load(completion_word);
+        while (seen < cur && !atomic_compare_exchange_weak(completion_word, &seen, cur)) {}
+    }
     os_unfair_lock_unlock(&done_lock);
     if (atomic_load(&done_waiters) > 0) {
         pthread_mutex_lock(&done_wait_lock);
         pthread_cond_broadcast(&done_wait_cv);
         pthread_mutex_unlock(&done_wait_lock);
     }
-    if (!completion_word) return;
-    u64 seen = atomic_load(completion_word);
-    while (seen < cur && !atomic_compare_exchange_weak(completion_word, &seen, cur)) {}
 }
 
 // Snapshot the contiguous completion counter under the lock used by callbacks.
