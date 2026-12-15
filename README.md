@@ -47,6 +47,14 @@ GPTK_DMG=/path/to/Game_Porting_Toolkit.dmg ./setup.sh
 
 *(You can still invoke `tools/macos/run.sh` directly with `MACBOX_*` environment variables if you prefer.)*
 
+### Launcher (optional)
+
+`setup.sh` finishes by building the optional native **MacBox Launcher**; if that step is skipped or fails, build it later with `sh tools/macos/build-launcher.sh` and open it with `open "target/MacBox Launcher.app"`. The launcher is a graphical front end for the same `macbox.sh` presets and advanced options, with Mac specs, live memory/CPU/GPU usage and session logs.
+
+For scripts, `open -g -n "target/MacBox Launcher.app" --args --headless` opens the launcher behind other apps without taking focus or showing a Dock icon. Reopen it normally to bring the same window forward.
+
+MacBox includes no games. Point the launcher at a folder containing your own user-supplied title files; those files stay outside this repository, as do the launcher's settings, history and logs.
+
 ### Optional: Native ARM64 Wine 12 + ARM64EC (FEX or Apple CrossArchitecture — Zero Rosetta)
 
 On **macOS 27+**, MacBox can also run `gdk-run.exe` natively as an **ARM64EC** binary inside upstream **ARM64 Wine 12** using either **FEX (`hadron-plus-perf`)** or Apple's **`CrossArchitecture.framework` (`libcrossarchitecture.dll`)** for x86-64 title code — removing Rosetta 2 completely. Using `CrossArchitecture.framework` instead of FEX requires **Apple Game Porting Toolkit 4.0 beta 4+** (see `docs/macos-arm64.md` for staging and Wine registry setup).
@@ -103,7 +111,7 @@ tools/macos/fetch-arm64ec-sdk.sh
 | `MACBOX_METAL_RETINA` | `0`, `1` | `0` | `1` renders the present layer at 2× Retina scale (e.g. `2560x1440` for a `1280x720` window); **`0`** keeps 1× scale for lower presentation/memory cost. |
 | `MACBOX_METAL_RT_COMPRESS` | `0`, `1` | `0` | Opt-in. **`1`** omits speculative `ShaderWrite` usage on pure render targets for lossless render-target compression. It has caused broken rendering (#120), so leave it at `0` unless you are testing it. |
 | `MACBOX_METAL_MAX_TEX_DIM` | `0`, `256`, `512`, `1024` | `512` | Caps maximum dimension of streamed compressed mipmapped textures (`0` = uncapped). Use **`256`** on 16–24 GiB Macs to save ~1–2 GiB VRAM and reduce memory pressure; `512`–`1024` on 32 GiB+ Macs. |
-| `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Replaces console FSR/FidelityFX upscaling with native Apple MetalFX (`temporal` = `MTLFXTemporalScaler`, best quality/speed; `spatial` = fallback if temporal shimmers; `0` = disabled). |
+| `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear` | `temporal` | Replaces console FSR/FidelityFX upscaling with native Apple MetalFX (`temporal` = `MTLFXTemporalScaler`, best quality/speed; `spatial` = fallback if temporal shimmers). Set `MACBOX_FIDELITYFX_SPATIAL=0` to disable the native replacement. |
 | `MACBOX_METALFX_FG` | `0`, `1` | `0` | Optional MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). Can double displayed FPS, but consumes extra GPU time and adds input latency — if your GPU is already at 95–100%, `0` often feels smoother. |
 | `MACBOX_METAL_FPS_OVERLAY` | `0`, `1` | `1` | Shows the live FPS / frame-time / CPU / GPU / RAM / SYS HUD pill in the top-left corner (`0` hides it). |
 | `MACBOX_FPS_HUD_CORNER` | `tl`, `tr`, `bl`, `br` | `tl` | Places the FPS overlay in the selected corner. |
@@ -258,7 +266,7 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_WINDOW_MAX` | `WxH` | preset | Cap window dimensions (e.g. `1280x720`, `1920x1080`). |
 | `MACBOX_METAL_RETINA` | `0`, `1` | preset | `1` uses 2× Retina backing scale; `0` uses 1× scale. |
 | `MACBOX_METAL_STRETCH` | `0`, `1` | `0` | `1` stretches presentation to fill window instead of aspect-preserving letterboxing. |
-| `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear`, `0` | `temporal` | Native MetalFX upscaler replacement for console FSR/FidelityFX. |
+| `MACBOX_FIDELITYFX_METALFX` | `temporal`, `spatial`, `bilinear` | `temporal` | Native MetalFX upscaler replacement for console FSR/FidelityFX (`MACBOX_FIDELITYFX_SPATIAL=0` disables the replacement). |
 | `MACBOX_METALFX_FG` | `0`, `1` | preset | MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). |
 | `MACBOX_FG_PACE_RATIO` | `0.20`..`0.55` | `0.48` | Target pacing ratio between interpolated and real frames under MetalFX FG. |
 | `MACBOX_FG_MAX_HOLD_MS` | `4.0`..`100.0` | `45.0` | Maximum target on-glass hold duration (ms) for paced frames under MetalFX FG so slow base frames stay symmetrically paced (~50/50) instead of 1:3 jitter. |
