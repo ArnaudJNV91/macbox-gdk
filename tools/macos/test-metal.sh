@@ -119,3 +119,19 @@ if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok\. 1 passed; 0 failed;
     echo "The GPU-validation binding test must run without skips." >&2
     exit 1
 fi
+
+# A wait must not return before Metal completed the command buffer, with one
+# queue and with async compute's two. Fresh processes: the bridge reads
+# MACBOX_METAL_ASYNC_COMPUTE once.
+for async in 0 1; do
+    if ! MACBOX_METAL_ASYNC_COMPUTE=$async tools/macos/test-wine.sh -p gdk-gpu --lib metal::tests::wait \
+        -- --test-threads=1 --nocapture >"$log" 2>&1; then
+        cat "$log"
+        exit 1
+    fi
+    cat "$log"
+    if grep -q 'SKIPPED' "$log" || ! grep -q '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$log"; then
+        echo "The completion-wait tests must run without skips (MACBOX_METAL_ASYNC_COMPUTE=$async)." >&2
+        exit 1
+    fi
+done
