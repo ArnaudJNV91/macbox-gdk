@@ -81,3 +81,6 @@ HANDOFF.md
 
 # Claude Code agent worktrees (whole checkouts of their own)
 /.claude/worktrees/
+
+# SwiftPM local package build directory (launcher uses target/ scratch paths)
+/tools/macos/launcher/.build/

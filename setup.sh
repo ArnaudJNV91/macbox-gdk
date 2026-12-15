@@ -140,6 +140,16 @@ cargo build --quiet --release -p gdk-run --target x86_64-pc-windows-gnullvm
 # example game_dir does not exist yet, so a fresh setup does not fail here.
 tools/macos/run.sh --version > /dev/null 2>&1 || die "MacBox did not start under Wine. Run tools/macos/run.sh --version to see why"
 
+# 8. Optional native launcher. It is a convenience UI over macbox.sh, never a
+# requirement for using MacBox, so a toolchain problem here must not undo the
+# rest of setup.
+say "building the launcher (optional)"
+if sh tools/macos/build-launcher.sh; then
+  print "Open it with: open \"$ROOT/target/MacBox Launcher.app\""
+else
+  print -P "%F{yellow}warning:%f the optional launcher did not build; setup continues. Run sh tools/macos/build-launcher.sh to see why"
+fi
+
 print
 print -P "%F{green}Setup finished.%f"
 print "To run the synthetic Metal GPU tests:"
